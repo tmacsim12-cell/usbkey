@@ -1,0 +1,27 @@
+#!/usr/bin/ash
+# Wait up to 20 seconds for the USB partition named by cryptkey=UUID=... so
+# the stick may be plugged in after power-on. Always returns success: when
+# the keyfile never appears the encrypt hook asks for the disk passphrase as
+# usual, so this can never prevent the machine from booting.
+
+run_hook() {
+    local cryptkey tag uuid i
+    cryptkey="$(getarg cryptkey)"
+    case "$cryptkey" in
+        UUID=*:*) tag="${cryptkey%%:*}"; uuid="${tag#UUID=}" ;;
+        *) return 0 ;;
+    esac
+    [ -n "$uuid" ] || return 0
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if [ -e "/dev/disk/by-uuid/$uuid" ]; then
+            return 0
+        fi
+        if command -v blkid >/dev/null 2>&1 && blkid -lt "UUID=$uuid" -o device >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 0
+}

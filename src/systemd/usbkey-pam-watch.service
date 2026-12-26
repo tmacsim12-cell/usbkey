@@ -1,0 +1,6 @@
+[Unit]
+Description=Re-apply the usbkey PAM gates after PAM file updates
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/usbkey repair --pam-only

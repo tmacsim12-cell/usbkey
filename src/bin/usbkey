@@ -1,0 +1,552 @@
+#!/bin/bash
+# usbkey — turn a USB flash drive into the key that unlocks this Omarchy computer.
+#
+#   sudo usbkey enroll [--device /dev/sdX]  prepare a USB stick and enable the key
+#   sudo usbkey status                      show the current configuration
+#   sudo usbkey repair                      re-apply the gates after system updates
+#   sudo usbkey disable                     revoke the LUKS key and remove all gates
+set -euo pipefail
+
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+case "${1:-help}" in
+  enroll | disable | repair | status)
+    if (( EUID != 0 )); then
+      exec sudo -- "$SELF" "$@"
+    fi
+    ;;
+esac
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# shellcheck source=/dev/null
+. /usr/local/lib/usbkey/usbkey-common.sh
+
+CMDLINE_GROUP=usbkey
+MKINITCPIO_DROPIN=/etc/mkinitcpio.conf.d/50-usbkey.conf
+GUARD_UNIT=usbkey-guard.service
+WATCH_PATH_UNIT=usbkey-pam-watch.path
+WATCH_SERVICE_UNIT=usbkey-pam-watch.service
+
+die() {
+  echo "usbkey: $*" >&2
+  exit 1
+}
+info() { echo "==> $*"; }
+
+usage() {
+  cat <<'EOF'
+Usage:
+  sudo usbkey enroll [--device /dev/sdX]   Write the key to a USB flash drive (ERASES it)
+  sudo usbkey status                       Show configuration and live state
+  sudo usbkey repair [--pam-only]          Re-apply PAM/udev/boot integration
+  sudo usbkey disable                      Revoke the LUKS key and remove the gates
+EOF
+}
+
+check_installed() {
+  local f
+  for f in \
+    "$USBKEY_LIB/usbkey-common.sh" \
+    "$USBKEY_LIB/usbkey-check" \
+    "$USBKEY_LIB/usbkey-udev" \
+    "$USBKEY_LIB/usbkey-verify" \
+    "$USBKEY_LIB/usbkey-lock" \
+    "$USBKEY_LIB/usbkey-guard" \
+    "$USBKEY_LIB/90-usbkey.rules.in" \
+    /etc/initcpio/hooks/usbkey-wait \
+    /etc/initcpio/install/usbkey-wait \
+    /etc/systemd/system/$GUARD_UNIT \
+    /etc/systemd/system/$WATCH_PATH_UNIT \
+    /etc/systemd/system/$WATCH_SERVICE_UNIT \
+    /etc/systemd/system/usbkey-udev.service; do
+    [[ -e $f ]] || die "missing $f — run 'sudo /path/to/usbkey/install.sh' first"
+  done
+}
+
+check_environment() {
+  local c
+  for c in lsblk blkid parted mkfs.vfat wipefs cryptsetup sha256sum mount umount udevadm logger findmnt seq sleep \
+    omarchy-boot-cmdline omarchy-boot-rebuild runuser loginctl systemctl; do
+    command -v "$c" >/dev/null 2>&1 || die "required command not found: $c"
+  done
+  local cmdline hook_lines
+  cmdline=$(</proc/cmdline)
+  hook_lines=$(grep -hE '^[[:space:]]*HOOKS(\+)?=\(' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null || true)
+  # The comments in Omarchy's drop-ins mention sd-encrypt; only active HOOKS
+  # assignments count, and this machine's busybox line has "block encrypt".
+  if ! grep -qE 'block[[:space:]]+encrypt([[:space:]]|$)' <<<"$hook_lines"; then
+    die "unsupported initramfs: expected the busybox encrypt hook (this Omarchy install uses it)"
+  fi
+  [[ " $cmdline " == *" cryptdevice="* ]] || die "the root filesystem is not LUKS-encrypted (no cryptdevice= in /proc/cmdline)"
+}
+
+detect_luks_device() {
+  local src ancestry dev
+  src=$(findmnt -no SOURCE / 2>/dev/null) || return 1
+  [[ -n $src ]] || return 1
+  ancestry=$(lsblk -nsrpo NAME,TYPE,FSTYPE "${src%%\[*}" 2>/dev/null) || return 1
+  dev=$(awk '$3 == "crypto_LUKS" { print $1; exit }' <<<"$ancestry")
+  [[ -n $dev && -b $dev ]] || return 1
+  printf '%s\n' "$dev"
+}
+
+list_usb_disks() {
+  lsblk -dnpo NAME,TRAN,TYPE,SIZE,MODEL 2>/dev/null | awk '$2 == "usb" && $3 == "disk" { print $1 }'
+}
+
+write_mkinitcpio_dropin() {
+  install -d -m 755 /etc/mkinitcpio.conf.d
+  cat >"$MKINITCPIO_DROPIN" <<'EOF'
+# Managed by usbkey: insert the usbkey-wait hook right before encrypt so the
+# flash drive may be plugged in after power-on, until the wait times out.
+_usbkey_hooks=()
+for _usbkey_h in "${HOOKS[@]}"; do
+  [[ $_usbkey_h == usbkey-wait ]] && continue
+  [[ $_usbkey_h == encrypt ]] && _usbkey_hooks+=(usbkey-wait)
+  _usbkey_hooks+=("$_usbkey_h")
+done
+HOOKS=("${_usbkey_hooks[@]}")
+unset _usbkey_hooks _usbkey_h
+EOF
+  chmod 644 "$MKINITCPIO_DROPIN"
+}
+
+write_udev_rule() {
+  local uuid=$1
+  sed "s/@UUID@/$uuid/g" "$USBKEY_LIB/90-usbkey.rules.in" >"$USBKEY_RULES_FILE.new"
+  chmod 644 "$USBKEY_RULES_FILE.new"
+  mv -f -- "$USBKEY_RULES_FILE.new" "$USBKEY_RULES_FILE"
+  udevadm control --reload-rules
+}
+
+# ---------------------------------------------------------------------------
+# enroll
+# ---------------------------------------------------------------------------
+
+enrolled_ok=0
+luks_added=0
+luks_dev=""
+luks_slot=""
+tmpkey=""
+mnt=""
+pam_touched=0
+udev_touched=0
+boot_touched=0
+services_touched=0
+
+rollback_enroll() {
+  set +e
+  echo "usbkey: rolling back changes..." >&2
+  if (( services_touched )); then
+    systemctl disable --now "$GUARD_UNIT" "$WATCH_PATH_UNIT" >/dev/null 2>&1
+    systemctl stop "$WATCH_SERVICE_UNIT" >/dev/null 2>&1
+  fi
+  rm -f -- "$USBKEY_ETC/enabled"
+  if (( pam_touched )); then
+    usbkey_pam_strip >/dev/null 2>&1
+  fi
+  if (( udev_touched )); then
+    rm -f -- "$USBKEY_RULES_FILE"
+    udevadm control --reload-rules >/dev/null 2>&1
+  fi
+  rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new"
+  if (( boot_touched )); then
+    rm -f -- "$MKINITCPIO_DROPIN"
+    omarchy-boot-cmdline unset "$CMDLINE_GROUP" >/dev/null 2>&1
+    if ! omarchy-boot-rebuild >/dev/null 2>&1; then
+      echo "usbkey: boot image rebuild failed during rollback; run: sudo omarchy-boot-rebuild" >&2
+    fi
+  fi
+  if (( luks_added )); then
+    if ! cryptsetup -q luksRemoveKey "$luks_dev" "$tmpkey" >/dev/null 2>&1; then
+      echo "usbkey: could not revoke the new LUKS key slot ${luks_slot:-?}; revoke it manually:" >&2
+      echo "  sudo cryptsetup luksKillSlot $luks_dev ${luks_slot:-<slot>}" >&2
+    fi
+  fi
+  rm -rf -- "$USBKEY_ETC"
+}
+
+cleanup_enroll() {
+  local rc=$?
+  trap - EXIT
+  if (( rc != 0 && enrolled_ok == 0 )); then
+    rollback_enroll
+  fi
+  if [[ -n ${mnt:-} && -d ${mnt:-} ]]; then
+    umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+    rmdir "$mnt" 2>/dev/null || true
+  fi
+  [[ -n ${tmpkey:-} ]] && rm -f -- "$tmpkey"
+  exit "$rc"
+}
+
+do_enroll() {
+  local enroll_device="" arg
+  while (( $# )); do
+    case $1 in
+      --device)
+        (( $# >= 2 )) || die "--device needs a path"
+        enroll_device=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      -*)
+        die "unknown option: $1"
+        ;;
+      *)
+        [[ -z $enroll_device ]] || die "only one device may be given"
+        enroll_device=$1
+        shift
+        ;;
+    esac
+  done
+  [[ -t 0 ]] || die "run this from a terminal: cryptsetup asks for your disk passphrase"
+
+  check_installed
+  check_environment
+  if [[ -e $USBKEY_ETC/config ]]; then
+    die "usbkey is already enrolled; run 'sudo usbkey disable' first to replace the USB key"
+  fi
+
+  luks_dev=$(detect_luks_device) || die "could not determine the LUKS device under /"
+
+  local dev
+  if [[ -z $enroll_device ]]; then
+    local disks=()
+    mapfile -t disks < <(list_usb_disks)
+    if (( ${#disks[@]} == 0 )); then
+      die "no USB disk found. Plug the flash drive in and run again, or pass its device: sudo usbkey enroll /dev/sdX"
+    fi
+    if (( ${#disks[@]} > 1 )); then
+      echo "Several USB disks found:" >&2
+      for arg in "${disks[@]}"; do
+        lsblk -dpo NAME,SIZE,MODEL,TRAN "$arg" >&2 || true
+      done
+      die "choose one explicitly: sudo usbkey enroll /dev/sdX"
+    fi
+    dev=${disks[0]}
+  else
+    dev=$enroll_device
+  fi
+
+  [[ $dev == /dev/* && -b $dev ]] || die "not a block device: $dev"
+  dev=$(readlink -f -- "$dev")
+  [[ $(lsblk -dnpo TYPE "$dev" 2>/dev/null) == disk ]] ||
+    die "give the whole USB disk (for example /dev/sda), not a partition"
+  case $dev in
+    /dev/loop* | /dev/zram* | /dev/dm-* | /dev/mapper/*) die "$dev is not a physical USB disk" ;;
+  esac
+
+  if lsblk -nrpo NAME "$dev" | grep -qxF -- "$(readlink -f -- "$luks_dev")"; then
+    die "refusing to erase $dev: it contains the encrypted system disk ($luks_dev)"
+  fi
+  if [[ -n $(lsblk -nrpo MOUNTPOINTS "$dev" 2>/dev/null | tr -d '[:space:]') ]]; then
+    die "$dev or one of its partitions is mounted. Unmount it first."
+  fi
+
+  local size
+  size=$(lsblk -bdno SIZE "$dev" 2>/dev/null || echo 0)
+  if (( size < 128 * 1024 * 1024 )); then
+    lsblk -dpo NAME,SIZE,MODEL,TRAN "$dev" >&2 || true
+    die "$dev reports size ${size} bytes (too small or no media). Check that the USB flash drive is inserted properly."
+  fi
+
+  echo "USB disk selected:"
+  lsblk -dpo NAME,SIZE,MODEL,TRAN "$dev"
+  echo
+  echo "WARNING: EVERYTHING on $dev will be erased and replaced by the USB key."
+  local confirm=""
+  read -r -p "Type ERASE to continue: " confirm || true
+  [[ $confirm == ERASE ]] || die "cancelled"
+
+  trap cleanup_enroll EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  info "Partitioning and formatting $dev..."
+  wipefs -a "$dev" >/dev/null
+  parted -s "$dev" mklabel gpt mkpart USBKEY fat32 1MiB 100% >/dev/null
+  partprobe "$dev" >/dev/null 2>&1 || true
+  udevadm settle --timeout=15 2>/dev/null || true
+
+  local part="" i
+  for i in $(seq 1 30); do
+    part=$(lsblk -nrpo NAME,TYPE "$dev" 2>/dev/null | awk '$2 == "part" { print $1; exit }')
+    if [[ -n $part && -b $part ]]; then break; fi
+    sleep 0.5
+  done
+  [[ -n $part && -b $part ]] || die "the new partition did not appear on $dev"
+
+  if ! mkfs.vfat -F 32 -n USBKEY "$part" >/dev/null 2>&1; then
+    mkfs.vfat -n USBKEY "$part" >/dev/null || die "could not format $part as FAT"
+  fi
+  udevadm settle --timeout=15 2>/dev/null || true
+
+  local usb_uuid usb_sha
+  usb_uuid=$(blkid -s UUID -o value "$part" 2>/dev/null || true)
+  [[ -n $usb_uuid ]] || die "could not read the new filesystem UUID"
+
+  info "Writing the random keyfile to the USB drive..."
+  mnt=$(mktemp -d /run/usbkey-enroll.XXXXXX)
+  tmpkey=$(mktemp /run/usbkey-key.XXXXXX)
+  chmod 600 -- "$tmpkey"
+  mount -t vfat -o rw,nosuid,nodev,noexec "$part" "$mnt" || die "could not mount $part"
+  dd if=/dev/urandom of="$tmpkey" bs=64 count=1 status=none
+  cp -- "$tmpkey" "$mnt/$USBKEY_KEYFILE_NAME" || die "could not write $USBKEY_KEYFILE_NAME"
+  sync
+  usb_sha=$(sha256sum -- "$mnt/$USBKEY_KEYFILE_NAME" | awk '{print $1}')
+  umount "$mnt"
+  rmdir "$mnt"
+  mnt=""
+  [[ $usb_sha == "$(sha256sum -- "$tmpkey" | awk '{print $1}')" ]] ||
+    die "the keyfile read back from the USB drive differs; aborting"
+
+  # Wait until udev exposes the fresh filesystem by UUID.
+  for i in $(seq 1 20); do
+    [[ -e $USBKEY_DEV_DIR/$usb_uuid ]] && break
+    udevadm settle --timeout=2 2>/dev/null || true
+    sleep 0.5
+  done
+  [[ -e $USBKEY_DEV_DIR/$usb_uuid ]] ||
+    die "the USB filesystem $usb_uuid did not appear under $USBKEY_DEV_DIR"
+
+  info "Adding the USB keyfile to LUKS on $luks_dev."
+  echo "    Enter your disk encryption passphrase when cryptsetup asks."
+  cryptsetup luksAddKey --iter-time 10 "$luks_dev" "$tmpkey" ||
+    die "could not add the USB keyfile to LUKS; nothing was changed"
+  luks_added=1
+  cryptsetup open --test-passphrase --key-file "$tmpkey" "$luks_dev" >/dev/null 2>&1 ||
+    die "the new keyfile does not open LUKS; aborting"
+
+  local slot_out=""
+  slot_out=$(cryptsetup open --test-passphrase --verbose --token-type passphrase-only \
+    --key-file "$tmpkey" "$luks_dev" 2>&1) || true
+  luks_slot=$(grep -o 'Key slot [0-9]* unlocked' <<<"$slot_out" 2>/dev/null | grep -o '[0-9]*' | head -n1) ||
+    luks_slot=""
+
+  info "Saving configuration..."
+  install -d -m 755 -o root -g root "$USBKEY_ETC"
+  cat >"$USBKEY_ETC/config" <<EOF
+UUID=$usb_uuid
+KEYFILE=/$USBKEY_KEYFILE_NAME
+KEY_SHA256=$usb_sha
+LUKS_DEV=$luks_dev
+LUKS_SLOT=$luks_slot
+INITRAMFS_HOOK=encrypt
+EOF
+  chown root:root "$USBKEY_ETC/config"
+  chmod 600 "$USBKEY_ETC/config"
+  printf '%s\n' "$usb_uuid" >"$USBKEY_ETC/uuid"
+  chown root:root "$USBKEY_ETC/uuid"
+  chmod 644 "$USBKEY_ETC/uuid"
+  : >"$USBKEY_ETC/enabled"
+  chown root:root "$USBKEY_ETC/enabled"
+  chmod 644 "$USBKEY_ETC/enabled"
+
+  info "Adding the USB gate to the lock screen and login PAM..."
+  pam_touched=1
+  usbkey_pam_apply
+
+  info "Installing the udev rule..."
+  udev_touched=1
+  write_udev_rule "$usb_uuid"
+
+  info "Configuring the boot-time unlock..."
+  boot_touched=1
+  write_mkinitcpio_dropin
+  omarchy-boot-cmdline set "$CMDLINE_GROUP" "cryptkey=UUID=$usb_uuid:vfat:/$USBKEY_KEYFILE_NAME"
+
+  services_touched=1
+  systemctl daemon-reload
+  systemctl enable "$GUARD_UNIT" "$WATCH_PATH_UNIT" >/dev/null
+  systemctl start "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
+
+  info "Rebuilding boot images (this takes a moment)..."
+  omarchy-boot-rebuild
+
+  info "Verifying the live USB key..."
+  "$USBKEY_LIB/usbkey-udev" add || true
+  if ! "$USBKEY_LIB/usbkey-check"; then
+    die "the key was written but the live verification failed; see 'sudo usbkey status'"
+  fi
+
+  enrolled_ok=1
+  echo
+  echo "USB KEY ENABLED."
+  echo "  - Keep this USB flash drive inserted before turning the computer on:"
+  echo "    the disk then unlocks and Omarchy signs in by itself."
+  echo "  - If it is not inserted, boot waits 20 s and then asks for your disk"
+  echo "    encryption passphrase (the emergency way in)."
+  echo "  - Pulling the flash drive out locks the screen; without it the lock"
+  echo "    screen refuses to unlock. Unlock with the USB inserted + password."
+  echo "  - TTY login (Ctrl+Alt+F2) still uses your password, so you can run"
+  echo "    'sudo usbkey disable' or replace a lost USB key."
+  echo "  - Emergency fallback: the disk encryption passphrase still works."
+}
+
+# ---------------------------------------------------------------------------
+# disable
+# ---------------------------------------------------------------------------
+
+do_disable() {
+  if ! usbkey_config_load; then
+    echo "usbkey is not configured; nothing to disable."
+    return 0
+  fi
+  check_installed
+
+  local slot=$USB_LUKS_SLOT
+  if [[ -n $USB_LUKS_DEV && -b $USB_LUKS_DEV ]] && cryptsetup isLuks "$USB_LUKS_DEV" 2>/dev/null; then
+    [[ -n $slot ]] || die "no LUKS key slot is recorded in $USBKEY_ETC/config; revoke it manually with cryptsetup luksKillSlot before disabling"
+    local dump=""
+    dump=$(cryptsetup luksDump "$USB_LUKS_DEV" 2>/dev/null || true)
+    if grep -Eq "^[[:space:]]*${slot}:[[:space:]]+luks2([[:space:]]|$)" <<<"$dump"; then
+      [[ -t 0 ]] || die "run this from a terminal: cryptsetup asks for your disk passphrase to revoke key slot $slot"
+      info "Revoking LUKS key slot $slot on $USB_LUKS_DEV (enter your disk encryption passphrase)..."
+      cryptsetup luksKillSlot "$USB_LUKS_DEV" "$slot" ||
+        die "could not revoke LUKS key slot $slot; nothing was disabled"
+    else
+      info "LUKS key slot $slot is already gone."
+    fi
+  else
+    echo "usbkey: warning: LUKS device $USB_LUKS_DEV not found; continuing with removing the gates" >&2
+  fi
+
+  systemctl disable --now "$GUARD_UNIT" "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
+  systemctl stop "$WATCH_SERVICE_UNIT" >/dev/null 2>&1 || true
+  rm -f -- "$USBKEY_ETC/enabled"
+
+  info "Removing the PAM gates..."
+  usbkey_pam_strip
+
+  info "Removing the udev rule..."
+  rm -f -- "$USBKEY_RULES_FILE"
+  udevadm control --reload-rules
+
+  rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new"
+  rmdir "$USBKEY_RUN" 2>/dev/null || true
+
+  info "Removing the boot-time unlock configuration..."
+  rm -f -- "$MKINITCPIO_DROPIN"
+  omarchy-boot-cmdline unset "$CMDLINE_GROUP"
+  rm -rf -- "$USBKEY_ETC"
+
+  info "Rebuilding boot images (this takes a moment)..."
+  omarchy-boot-rebuild
+
+  echo
+  echo "usbkey disabled. The computer asks for the disk passphrase at boot again,"
+  echo "and the USB key no longer unlocks anything. The flash drive itself still"
+  echo "contains the old random keyfile; format it if you like."
+}
+
+# ---------------------------------------------------------------------------
+# repair / status
+# ---------------------------------------------------------------------------
+
+do_repair() {
+  local pam_only=0
+  case "${1:-}" in
+    --pam-only) pam_only=1 ;;
+    "") ;;
+    *) die "usage: sudo usbkey repair [--pam-only]" ;;
+  esac
+  if ! usbkey_config_load || [[ ! -f $USBKEY_ETC/enabled ]]; then
+    (( pam_only )) && return 0
+    die "usbkey is not configured; run 'sudo usbkey enroll' first"
+  fi
+  check_installed
+  usbkey_pam_apply
+  if (( pam_only )); then
+    return 0
+  fi
+
+  write_udev_rule "$USB_UUID"
+  write_mkinitcpio_dropin
+  omarchy-boot-cmdline set "$CMDLINE_GROUP" "cryptkey=UUID=$USB_UUID:vfat:/$USBKEY_KEYFILE_NAME"
+  systemctl daemon-reload
+  systemctl enable "$GUARD_UNIT" "$WATCH_PATH_UNIT" >/dev/null
+  systemctl start "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
+  info "Rebuilding boot images (this takes a moment)..."
+  omarchy-boot-rebuild
+  "$USBKEY_LIB/usbkey-udev" add || true
+  echo "usbkey repaired."
+}
+
+do_status() {
+  if ! usbkey_config_load; then
+    echo "usbkey: not configured (run: sudo usbkey enroll)"
+    return 0
+  fi
+  echo "USB key UUID : $USB_UUID"
+  echo "Key file     : /$USBKEY_KEYFILE_NAME on the USB partition"
+  echo "Key SHA-256  : $USB_KEY_SHA256"
+  if "$USBKEY_LIB/usbkey-check" >/dev/null 2>&1; then
+    echo "USB key now  : INSERTED (verified)"
+  else
+    echo "USB key now  : not present / not verified"
+  fi
+  if [[ -n $USB_LUKS_DEV && -b $USB_LUKS_DEV ]]; then
+    local dump=""
+    dump=$(cryptsetup luksDump "$USB_LUKS_DEV" 2>/dev/null || true)
+    if grep -Eq "^[[:space:]]*${USB_LUKS_SLOT}:[[:space:]]+luks2([[:space:]]|$)" <<<"$dump"; then
+      echo "LUKS device  : $USB_LUKS_DEV, key slot $USB_LUKS_SLOT (enabled)"
+    else
+      echo "LUKS device  : $USB_LUKS_DEV, key slot ${USB_LUKS_SLOT:-?} (NOT found)"
+    fi
+  else
+    echo "LUKS device  : ${USB_LUKS_DEV:-?} (not found)"
+  fi
+  echo "Boot cmdline : $(omarchy-boot-cmdline get "$CMDLINE_GROUP" 2>/dev/null || true)"
+  local name file
+  for name in "${USBKEY_PAM_REQUIRED[@]}" "${USBKEY_PAM_OPTIONAL[@]}"; do
+    file=$USBKEY_PAM_DIR/$name
+    [[ -f $file ]] || continue
+    if grep -qF "$USBKEY_PAM_CHECK" "$file"; then
+      echo "PAM gate     : $name (on)"
+    else
+      echo "PAM gate     : $name (OFF)"
+    fi
+  done
+  if [[ -f $USBKEY_RULES_FILE ]]; then echo "udev rule    : present"; else echo "udev rule    : MISSING"; fi
+  if [[ -f /etc/systemd/system/usbkey-udev.service ]]; then
+    echo "Udev service : installed (oneshot, restarted by the udev rule)"
+  else
+    echo "Udev service : MISSING"
+  fi
+  echo "Boot guard   : $(systemctl is-enabled "$GUARD_UNIT" 2>/dev/null || echo disabled)"
+  echo "PAM watcher  : $(systemctl is-enabled "$WATCH_PATH_UNIT" 2>/dev/null || echo disabled)"
+  if [[ -f $MKINITCPIO_DROPIN ]]; then echo "Initramfs    : configured"; else echo "Initramfs    : MISSING"; fi
+  if [[ -f /etc/initcpio/hooks/usbkey-wait ]]; then echo "Initcpio hook: present"; else echo "Initcpio hook: MISSING"; fi
+}
+
+case "${1:-help}" in
+  enroll)
+    shift
+    do_enroll "$@"
+    ;;
+  disable)
+    shift
+    (($# == 0)) || die "usage: sudo usbkey disable"
+    do_disable
+    ;;
+  repair)
+    shift
+    do_repair "$@"
+    ;;
+  status)
+    shift
+    (($# == 0)) || die "usage: sudo usbkey status"
+    do_status
+    ;;
+  help | -h | --help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

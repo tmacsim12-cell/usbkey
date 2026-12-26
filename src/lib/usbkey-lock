@@ -1,0 +1,17 @@
+#!/bin/bash
+# Lock every active graphical user session of this machine. Used when the
+# USB key is pulled out or when the desktop started without it.
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# shellcheck source=/dev/null
+. /usr/local/lib/usbkey/usbkey-common.sh
+
+found=0
+while IFS=$'\t' read -r uid name home; do
+  [[ -n $uid ]] || continue
+  found=1
+  usbkey_shell_for_session "$uid" "$name" "$home" lock lock >/dev/null 2>&1 || true
+done < <(usbkey_active_sessions)
+
+(( found ))

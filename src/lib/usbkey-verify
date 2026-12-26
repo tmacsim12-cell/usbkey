@@ -1,0 +1,124 @@
+#!/bin/bash
+# Root-side USB key verifier, called by udev (through usbkey-udev.service),
+# by the boot guard, and by usbkey enroll/repair.
+#
+#   add              check the USB partition by UUID, compare the keyfile
+#                    hash, and mark the key present in /run/usbkey/present
+#   reconcile        same, but also clear the mark and exit 10 when a key
+#                    that was present went away (the wrapper then locks)
+#   remove [force]   legacy remove helper; exits 10 when a previously present
+#                    key went away
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# shellcheck source=/dev/null
+. /usr/local/lib/usbkey/usbkey-common.sh
+
+check_keyfile() {
+  local file=$1 sum
+  [[ -f $file && ! -L $file ]] || return 1
+  sum=$(sha256sum -- "$file" 2>/dev/null | awk '{print $1}')
+  [[ -n $sum && $sum == "${USB_KEY_SHA256:-}" ]]
+}
+
+write_flag() {
+  mkdir -p -- "$USBKEY_RUN" || return 1
+  chmod 755 -- "$USBKEY_RUN" || return 1
+  printf '%s\n' "$USB_UUID" >"$USBKEY_RUN/.present.new" || return 1
+  chmod 644 -- "$USBKEY_RUN/.present.new" || return 1
+  mv -f -- "$USBKEY_RUN/.present.new" "$USBKEY_RUN/present"
+}
+
+clear_flag() {
+  rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new"
+}
+
+# Return 0 when the enrolled partition is present and its keyfile matches the
+# stored SHA-256. Does not touch the mark.
+key_is_valid() {
+  usbkey_config_load || return 1
+  [[ -f $USBKEY_ETC/enabled ]] || return 1
+
+  local dev="$USBKEY_DEV_DIR/$USB_UUID" mnt existing attempt
+  [[ -e $dev ]] || return 1
+
+  for attempt in 1 2 3; do
+    mnt=$(mktemp -d /run/usbkey-mnt.XXXXXX 2>/dev/null) || break
+    if mount -t vfat -o ro,nosuid,nodev,noexec "$dev" "$mnt" 2>/dev/null ||
+      mount -o ro,nosuid,nodev,noexec "$dev" "$mnt" 2>/dev/null; then
+      local ok=1
+      if check_keyfile "$mnt/$USBKEY_KEYFILE_NAME"; then
+        ok=0
+      fi
+      umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+      rmdir "$mnt" 2>/dev/null || true
+      return "$ok"
+    fi
+    rmdir "$mnt" 2>/dev/null || true
+    sleep 0.3
+  done
+
+  # udisks may already have mounted the stick; read the keyfile from there.
+  existing=$(findmnt -rn -o TARGET -S "$dev" 2>/dev/null | head -n1)
+  if [[ -n $existing ]] && check_keyfile "$existing/$USBKEY_KEYFILE_NAME"; then
+    return 0
+  fi
+  return 1
+}
+
+verify_and_mark() {
+  if key_is_valid; then
+    write_flag && return 0
+  fi
+  clear_flag
+  usbkey_log "USB key not verified (device=$USBKEY_DEV_DIR/$USB_UUID)"
+  return 1
+}
+
+reconcile() {
+  usbkey_config_load || { clear_flag; return 0; }
+  [[ -f $USBKEY_ETC/enabled ]] || { clear_flag; return 0; }
+
+  local had=0
+  [[ -f $USBKEY_RUN/present ]] && had=1
+
+  if key_is_valid; then
+    write_flag && return 0
+    return 1
+  fi
+  clear_flag
+  if (( had )); then
+    usbkey_log "USB key removed; key mark cleared"
+    return 10
+  fi
+  return 0
+}
+
+remove_key() {
+  local force=${1:-}
+  usbkey_config_load || { clear_flag; return 0; }
+  [[ -f $USBKEY_ETC/enabled ]] || { clear_flag; return 0; }
+  if [[ $force != force && -e $USBKEY_DEV_DIR/$USB_UUID ]]; then
+    return 0
+  fi
+  local had=0
+  [[ -f $USBKEY_RUN/present ]] && had=1
+  clear_flag
+  if (( had )); then
+    usbkey_log "USB key removed; key mark cleared"
+    return 10
+  fi
+  return 0
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  case "${1:-}" in
+    add) verify_and_mark; exit $? ;;
+    reconcile) reconcile; exit $? ;;
+    remove) remove_key "${2:-}"; exit $? ;;
+    *)
+      echo "Usage: usbkey-verify add|reconcile|remove [force]" >&2
+      exit 2
+      ;;
+  esac
+fi

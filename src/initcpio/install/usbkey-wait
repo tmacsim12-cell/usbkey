@@ -1,0 +1,18 @@
+#!/bin/bash
+# mkinitcpio install script for the usbkey-wait hook.
+
+build() {
+    # usb_storage is needed for USB sticks; vfat + nls for the key partition.
+    # "?" marks modules that may be builtin or absent, so older/newer kernels
+    # do not fail the image build.
+    map add_module 'usb_storage?' 'uas?' 'sd_mod?' 'xhci_pci?' 'xhci_hcd?' 'ehci_pci?' 'ehci_hcd?' 'vfat?' 'nls_cp437?' 'nls_iso8859-1?'
+    add_runscript
+}
+
+help() {
+    cat <<HELPEOF
+Waits briefly for the USB key partition named by cryptkey=UUID=... before
+the encrypt hook reads it, so the flash drive can be plugged in after
+power-on. Falls back to the normal passphrase prompt when it does not appear.
+HELPEOF
+}

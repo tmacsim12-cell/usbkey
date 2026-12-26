@@ -1,0 +1,7 @@
+[Unit]
+Description=usbkey USB device event (verify key or lock desktop)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/usbkey/usbkey-udev sync

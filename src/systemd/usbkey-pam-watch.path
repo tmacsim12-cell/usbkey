@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch the PAM files gated by usbkey
+
+[Path]
+PathModified=/etc/pam.d/omarchy-lock-password
+PathModified=/etc/pam.d/omarchy-login
+Unit=usbkey-pam-watch.service
+
+[Install]
+WantedBy=multi-user.target

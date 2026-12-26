@@ -1,0 +1,30 @@
+#!/bin/bash
+# Root-side entry point for USB key events. The udev rule starts
+# usbkey-udev.service, which runs "usbkey-udev sync" outside udev's sandbox
+# (a udev RUN program cannot mount the stick). The boot guard and the CLI
+# call "add" directly.
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+lib=/usr/local/lib/usbkey
+
+case "${1:-}" in
+  sync)
+    "$lib/usbkey-verify" reconcile >/dev/null 2>&1
+    rc=$?
+    if (( rc == 10 )); then
+      "$lib/usbkey-lock" >/dev/null 2>&1 || true
+    fi
+    ;;
+  add)
+    "$lib/usbkey-verify" add >/dev/null 2>&1 || true
+    ;;
+  remove)
+    "$lib/usbkey-verify" remove "${2:-}" >/dev/null 2>&1
+    rc=$?
+    if (( rc == 10 )); then
+      "$lib/usbkey-lock" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit 0

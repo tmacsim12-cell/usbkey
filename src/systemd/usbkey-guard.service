@@ -1,0 +1,13 @@
+[Unit]
+Description=Require the usbkey USB key for the desktop session
+Documentation=file:///usr/local/lib/usbkey/usbkey-guard
+After=greetd.service
+ConditionPathExists=/etc/usbkey/enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/usbkey/usbkey-guard
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

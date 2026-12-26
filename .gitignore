@@ -1,0 +1,20 @@
+# Never commit real keys, configuration or LUKS header backups.
+*.key
+usbkey.key
+luks-header-backup*
+*.bak
+*.img
+
+# Local logs and scratch files.
+*.log
+*.tmp
+/tmp/
+.env
+.env.*
+
+# Editor and OS noise.
+.DS_Store
+*~
+*.swp
+.idea/
+.vscode/

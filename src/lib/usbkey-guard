@@ -1,0 +1,60 @@
+#!/bin/bash
+# Boot guard: if the desktop session started without the verified USB key
+# (for example after typing the LUKS passphrase because the stick was not
+# inserted), lock the session right away. Omarchy's lock screen PAM gate then
+# refuses to unlock until the USB key is inserted.
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# shellcheck source=/dev/null
+. /usr/local/lib/usbkey/usbkey-common.sh
+
+[[ -f $USBKEY_ETC/enabled ]] || exit 0
+
+key_present() { /usr/local/lib/usbkey/usbkey-check >/dev/null 2>&1; }
+
+# Verify now too: the udev add event may not have been processed yet at boot.
+/usr/local/lib/usbkey/usbkey-udev add >/dev/null 2>&1 || true
+key_present && exit 0
+
+# Wait for the autologin session to appear (up to 90 s; the disk was already
+# unlocked, so this is just Hyprland and the shell starting).
+line=""
+for _ in $(seq 1 90); do
+  key_present && exit 0
+  line=$(usbkey_active_sessions | awk -F'\t' 'NR==1{print $1"\t"$2"\t"$3}')
+  [[ -n $line ]] && break
+  sleep 1
+done
+[[ -n $line ]] || exit 0
+
+uid=${line%%$'\t'*}
+rest=${line#*$'\t'}
+name=${rest%%$'\t'*}
+home=${rest#*$'\t'}
+
+# Ask the shell to lock until it holds (the shell socket may still be coming
+# up), giving up if the USB key shows up in the meantime. Re-verify the key
+# once on entry and every 5 s: a slow udev add event at boot must not cause a
+# false lock when the stick is actually present.
+/usr/local/lib/usbkey/usbkey-udev add >/dev/null 2>&1 || true
+key_present && exit 0
+tick=0
+for _ in $(seq 1 60); do
+  key_present && exit 0
+  if (( tick % 10 == 0 )); then
+    /usr/local/lib/usbkey/usbkey-udev add >/dev/null 2>&1 || true
+    key_present && exit 0
+  fi
+  tick=$((tick + 1))
+  usbkey_shell_for_session "$uid" "$name" "$home" lock lock >/dev/null 2>&1 || true
+  reply=$(usbkey_shell_for_session "$uid" "$name" "$home" lock status 2>/dev/null || true)
+  if [[ $reply == *'"locked":true'* || $reply == *'"secure":true'* ]]; then
+    usbkey_log "USB key absent at boot: locked session of $name"
+    exit 0
+  fi
+  sleep 0.5
+done
+
+usbkey_log "USB key absent at boot: could not lock session of $name"
+exit 0
