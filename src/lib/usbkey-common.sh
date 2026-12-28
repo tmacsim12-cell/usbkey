@@ -10,7 +10,10 @@ USBKEY_LIB=${USBKEY_LIB:-/usr/local/lib/usbkey}
 USBKEY_DEV_DIR=${USBKEY_DEV_DIR:-/dev/disk/by-uuid}
 USBKEY_RULES_FILE=${USBKEY_RULES_FILE:-/etc/udev/rules.d/90-usbkey.rules}
 USBKEY_PAM_DIR=${USBKEY_PAM_DIR:-/etc/pam.d}
+USBKEY_STATE_DIR=${USBKEY_STATE_DIR:-/var/lib/usbkey}
+USBKEY_GREETD_CONFIG=${USBKEY_GREETD_CONFIG:-/etc/greetd/config.toml}
 USBKEY_KEYFILE_NAME=usbkey.key
+USBKEY_LOG_NAME=usbkey.log
 
 # PAM services that get the USB gate. omarchy-lock-password is the Quickshell
 # lock screen, omarchy-login is the greetd login (greeter sign-in); the
@@ -23,6 +26,57 @@ USBKEY_PAM_LINE="auth       requisite pam_exec.so quiet $USBKEY_PAM_CHECK"
 
 usbkey_log() {
   logger -t usbkey -- "$*" 2>/dev/null || true
+}
+
+usbkey_now() {
+  date --iso-8601=seconds 2>/dev/null || date -Iseconds
+}
+
+# Persistent state lives in /var/lib/usbkey (root-owned, 0700): it has to
+# survive reboots, unlike /run/usbkey. The per-boot presence flag stays in /run.
+usbkey_state_ensure() {
+  [[ -d $USBKEY_STATE_DIR ]] || mkdir -p -m 700 -- "$USBKEY_STATE_DIR" || return 1
+  chmod 700 -- "$USBKEY_STATE_DIR" 2>/dev/null || true
+}
+
+usbkey_require_password_pending() {
+  [[ -f $USBKEY_STATE_DIR/require-password ]]
+}
+
+# Remember that the flash drive was pulled out: the next boot with the drive
+# must make the user type their password instead of logging in automatically.
+usbkey_require_password_set() {
+  local ts=${1:-$(usbkey_now)}
+  usbkey_state_ensure || return 1
+  printf '%s\n' "$ts" >"$USBKEY_STATE_DIR/require-password" || return 1
+  chmod 600 -- "$USBKEY_STATE_DIR/require-password" 2>/dev/null || true
+}
+
+usbkey_require_password_clear() {
+  rm -f -- "$USBKEY_STATE_DIR/require-password"
+}
+
+usbkey_key_state_get() {
+  local state=absent
+  [[ -f $USBKEY_STATE_DIR/key-state ]] && IFS= read -r state <"$USBKEY_STATE_DIR/key-state" || true
+  printf '%s\n' "${state:-absent}"
+}
+
+usbkey_key_state_set() {
+  usbkey_state_ensure || return 1
+  printf '%s\n' "$1" >"$USBKEY_STATE_DIR/key-state" || return 1
+  chmod 600 -- "$USBKEY_STATE_DIR/key-state" 2>/dev/null || true
+}
+
+# Queue the removal for /usbkey.log (the drive is gone right now, so the line
+# is appended the next time the drive is mounted) and arm the password gate.
+usbkey_record_removal() {
+  local ts=${1:-$(usbkey_now)}
+  usbkey_state_ensure || return 1
+  printf '%s\n' "$ts" >>"$USBKEY_STATE_DIR/pending-removal" || return 1
+  chmod 600 -- "$USBKEY_STATE_DIR/pending-removal" 2>/dev/null || true
+  usbkey_key_state_set absent || return 1
+  usbkey_require_password_set "$ts" || return 1
 }
 
 # Read /etc/usbkey/config into USB_* variables. Returns 1 when the key is not

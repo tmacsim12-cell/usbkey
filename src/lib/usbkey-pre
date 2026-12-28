@@ -1,0 +1,67 @@
+#!/bin/bash
+# Runs before greetd on every boot. After the flash drive was removed the
+# next boot must ask for the user's password: turn off greeter autologin for
+# this boot only (the original config is backed up in /var/lib/usbkey)
+# and mark the boot as gated. usbkey-first-login restores autologin after a
+# successful password login.
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# shellcheck source=/dev/null
+. /usr/local/lib/usbkey/usbkey-common.sh
+
+[[ -f $USBKEY_ETC/enabled ]] || exit 0
+usbkey_config_load || exit 0
+
+state=$USBKEY_STATE_DIR
+config=$USBKEY_GREETD_CONFIG
+backup=$state/greetd-config.autologin
+
+# The previous session ended with the drive still present, but it is absent
+# now: it was pulled out while the computer was off or during shutdown. The
+# time is only known approximately (boot time), which is the best available.
+if [[ $(usbkey_key_state_get) == present && ! -e $USBKEY_DEV_DIR/$USB_UUID ]]; then
+  usbkey_record_removal "$(usbkey_now)" || true
+  usbkey_log "USB key absent at boot; previous session's drive counts as removed"
+fi
+
+if ! usbkey_require_password_pending; then
+  rm -f -- "$USBKEY_RUN/gated" 2>/dev/null || true
+  exit 0
+fi
+
+has_autologin() {
+  [[ -f $config ]] && grep -q '^[[:space:]]*\[initial_session\][[:space:]]*$' "$config"
+}
+
+# Keep the original greeter configuration (with autologin) once, so it can be
+# restored after the user signs in with their password.
+if [[ ! -e $backup ]] && has_autologin; then
+  usbkey_state_ensure || true
+  cp -a -- "$config" "$backup" 2>/dev/null || true
+  chmod 600 -- "$backup" 2>/dev/null || true
+fi
+
+if has_autologin; then
+  if command -v omarchy-system-login >/dev/null 2>&1; then
+    omarchy-system-login --no-autologin >/dev/null 2>&1 ||
+      usbkey_log "ERROR: could not disable greeter autologin"
+  else
+    usbkey_log "ERROR: omarchy-system-login not found; cannot disable autologin"
+  fi
+fi
+
+# Only mark this boot gated when autologin is really off. Without the marker
+# usbkey-first-login refuses to clear the requirement, so a failed config edit
+# can never silently skip the password.
+if ! has_autologin; then
+  mkdir -p -- "$USBKEY_RUN" 2>/dev/null || true
+  chmod 755 -- "$USBKEY_RUN" 2>/dev/null || true
+  : >"$USBKEY_RUN/gated" 2>/dev/null || true
+  chmod 644 -- "$USBKEY_RUN/gated" 2>/dev/null || true
+  usbkey_log "USB key was removed earlier: autologin disabled, user password required on this boot"
+else
+  rm -f -- "$USBKEY_RUN/gated" 2>/dev/null || true
+fi
+
+exit 0

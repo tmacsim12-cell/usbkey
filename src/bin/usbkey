@@ -23,6 +23,8 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CMDLINE_GROUP=usbkey
 MKINITCPIO_DROPIN=/etc/mkinitcpio.conf.d/50-usbkey.conf
 GUARD_UNIT=usbkey-guard.service
+PRE_UNIT=usbkey-pre.service
+FIRST_LOGIN_UNIT=usbkey-first-login.service
 WATCH_PATH_UNIT=usbkey-pam-watch.path
 WATCH_SERVICE_UNIT=usbkey-pam-watch.service
 
@@ -51,10 +53,14 @@ check_installed() {
     "$USBKEY_LIB/usbkey-verify" \
     "$USBKEY_LIB/usbkey-lock" \
     "$USBKEY_LIB/usbkey-guard" \
+    "$USBKEY_LIB/usbkey-pre" \
+    "$USBKEY_LIB/usbkey-first-login" \
     "$USBKEY_LIB/90-usbkey.rules.in" \
     /etc/initcpio/hooks/usbkey-wait \
     /etc/initcpio/install/usbkey-wait \
     /etc/systemd/system/$GUARD_UNIT \
+    /etc/systemd/system/$PRE_UNIT \
+    /etc/systemd/system/$FIRST_LOGIN_UNIT \
     /etc/systemd/system/$WATCH_PATH_UNIT \
     /etc/systemd/system/$WATCH_SERVICE_UNIT \
     /etc/systemd/system/usbkey-udev.service; do
@@ -137,7 +143,7 @@ rollback_enroll() {
   set +e
   echo "usbkey: rolling back changes..." >&2
   if (( services_touched )); then
-    systemctl disable --now "$GUARD_UNIT" "$WATCH_PATH_UNIT" >/dev/null 2>&1
+    systemctl disable --now "$GUARD_UNIT" "$PRE_UNIT" "$FIRST_LOGIN_UNIT" "$WATCH_PATH_UNIT" >/dev/null 2>&1
     systemctl stop "$WATCH_SERVICE_UNIT" >/dev/null 2>&1
   fi
   rm -f -- "$USBKEY_ETC/enabled"
@@ -148,7 +154,8 @@ rollback_enroll() {
     rm -f -- "$USBKEY_RULES_FILE"
     udevadm control --reload-rules >/dev/null 2>&1
   fi
-  rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new"
+  rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new" "$USBKEY_RUN/gated"
+  rm -rf -- "$USBKEY_STATE_DIR"
   if (( boot_touched )); then
     rm -f -- "$MKINITCPIO_DROPIN"
     omarchy-boot-cmdline unset "$CMDLINE_GROUP" >/dev/null 2>&1
@@ -361,7 +368,7 @@ EOF
 
   services_touched=1
   systemctl daemon-reload
-  systemctl enable "$GUARD_UNIT" "$WATCH_PATH_UNIT" >/dev/null
+  systemctl enable "$GUARD_UNIT" "$PRE_UNIT" "$FIRST_LOGIN_UNIT" "$WATCH_PATH_UNIT" >/dev/null
   systemctl start "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
 
   info "Rebuilding boot images (this takes a moment)..."
@@ -382,6 +389,11 @@ EOF
   echo "    encryption passphrase (the emergency way in)."
   echo "  - Pulling the flash drive out locks the screen; without it the lock"
   echo "    screen refuses to unlock. Unlock with the USB inserted + password."
+  echo "  - After the flash drive was removed, the next boot with it inserted"
+  echo "    skips autologin and asks for your user password once; later boots"
+  echo "    with the flash drive inserted autologin again."
+  echo "  - Insertions and removals are logged in /$USBKEY_LOG_NAME on the flash"
+  echo "    drive and in the system journal (journalctl -t usbkey)."
   echo "  - TTY login (Ctrl+Alt+F2) still uses your password, so you can run"
   echo "    'sudo usbkey disable' or replace a lost USB key."
   echo "  - Emergency fallback: the disk encryption passphrase still works."
@@ -415,9 +427,22 @@ do_disable() {
     echo "usbkey: warning: LUKS device $USB_LUKS_DEV not found; continuing with removing the gates" >&2
   fi
 
-  systemctl disable --now "$GUARD_UNIT" "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
+  systemctl disable --now "$GUARD_UNIT" "$PRE_UNIT" "$FIRST_LOGIN_UNIT" "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
   systemctl stop "$WATCH_SERVICE_UNIT" >/dev/null 2>&1 || true
   rm -f -- "$USBKEY_ETC/enabled"
+
+  # If a gated boot disabled greeter autologin and never reached a password
+  # login, put the original greetd configuration back before forgetting state.
+  if [[ -f $USBKEY_STATE_DIR/greetd-config.autologin && -d ${USBKEY_GREETD_CONFIG%/*} ]]; then
+    if cp -a -- "$USBKEY_STATE_DIR/greetd-config.autologin" "$USBKEY_GREETD_CONFIG.usbkey.new" &&
+      chmod 644 -- "$USBKEY_GREETD_CONFIG.usbkey.new" &&
+      mv -f -- "$USBKEY_GREETD_CONFIG.usbkey.new" "$USBKEY_GREETD_CONFIG"; then
+      info "Restored the original greetd autologin configuration."
+    else
+      rm -f -- "$USBKEY_GREETD_CONFIG.usbkey.new"
+      echo "usbkey: warning: could not restore $USBKEY_GREETD_CONFIG from $USBKEY_STATE_DIR/greetd-config.autologin" >&2
+    fi
+  fi
 
   info "Removing the PAM gates..."
   usbkey_pam_strip
@@ -426,7 +451,8 @@ do_disable() {
   rm -f -- "$USBKEY_RULES_FILE"
   udevadm control --reload-rules
 
-  rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new"
+  rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new" "$USBKEY_RUN/gated"
+  rm -rf -- "$USBKEY_STATE_DIR"
   rmdir "$USBKEY_RUN" 2>/dev/null || true
 
   info "Removing the boot-time unlock configuration..."
@@ -468,7 +494,7 @@ do_repair() {
   write_mkinitcpio_dropin
   omarchy-boot-cmdline set "$CMDLINE_GROUP" "cryptkey=UUID=$USB_UUID:vfat:/$USBKEY_KEYFILE_NAME"
   systemctl daemon-reload
-  systemctl enable "$GUARD_UNIT" "$WATCH_PATH_UNIT" >/dev/null
+  systemctl enable "$GUARD_UNIT" "$PRE_UNIT" "$FIRST_LOGIN_UNIT" "$WATCH_PATH_UNIT" >/dev/null
   systemctl start "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
   info "Rebuilding boot images (this takes a moment)..."
   omarchy-boot-rebuild
@@ -518,7 +544,15 @@ do_status() {
     echo "Udev service : MISSING"
   fi
   echo "Boot guard   : $(systemctl is-enabled "$GUARD_UNIT" 2>/dev/null || echo disabled)"
+  echo "Pre-greetd   : $(systemctl is-enabled "$PRE_UNIT" 2>/dev/null || echo disabled)"
+  echo "First login  : $(systemctl is-enabled "$FIRST_LOGIN_UNIT" 2>/dev/null || echo disabled)"
   echo "PAM watcher  : $(systemctl is-enabled "$WATCH_PATH_UNIT" 2>/dev/null || echo disabled)"
+  if usbkey_require_password_pending; then
+    echo "Next boot    : user password required (USB key was removed)"
+  else
+    echo "Next boot    : autologin (when the USB key is inserted)"
+  fi
+  echo "USB log      : /$USBKEY_LOG_NAME on the USB partition"
   if [[ -f $MKINITCPIO_DROPIN ]]; then echo "Initramfs    : configured"; else echo "Initramfs    : MISSING"; fi
   if [[ -f /etc/initcpio/hooks/usbkey-wait ]]; then echo "Initcpio hook: present"; else echo "Initcpio hook: MISSING"; fi
 }

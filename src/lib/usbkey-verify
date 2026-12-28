@@ -33,6 +33,82 @@ clear_flag() {
   rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new"
 }
 
+# Append the queued removal (if any) and the new insertion to /usbkey.log on
+# the flash drive. The drive is gone at removal time, so the REMOVED line is
+# written on the next insertion using the timestamp saved by usbkey-verify.
+# A boot with the same continuously inserted drive is not logged as a new
+# insertion (state/key-state remembers that it was already present).
+append_usb_log() {
+  local now=$1 dev="$USBKEY_DEV_DIR/$USB_UUID"
+  local pending="$USBKEY_STATE_DIR/pending-removal"
+  local had_pending=0 need=0
+  [[ -s $pending ]] && had_pending=1
+  local prev_state
+  prev_state=$(usbkey_key_state_get)
+  (( had_pending )) && need=1
+  [[ $prev_state != present ]] && need=1
+
+  if (( !need )); then
+    usbkey_key_state_set present || true
+    return 0
+  fi
+
+  local target="" mnt="" own=0 existing opts
+  existing=$(findmnt -rn -o TARGET -S "$dev" 2>/dev/null | head -n1)
+  if [[ -n $existing ]]; then
+    opts=$(findmnt -rn -o OPTIONS -S "$dev" 2>/dev/null | head -n1)
+    if [[ ,$opts, == *,rw,* && -w $existing ]]; then
+      target=$existing
+    fi
+  fi
+  if [[ -z $target ]]; then
+    local attempt
+    for attempt in 1 2 3; do
+      mnt=$(mktemp -d /run/usbkey-log.XXXXXX 2>/dev/null) || break
+      if mount -t vfat -o rw,nosuid,nodev,noexec "$dev" "$mnt" 2>/dev/null ||
+        mount -o rw,nosuid,nodev,noexec "$dev" "$mnt" 2>/dev/null; then
+        target=$mnt
+        own=1
+        break
+      fi
+      rmdir "$mnt" 2>/dev/null || true
+      mnt=""
+      sleep 0.3
+    done
+  fi
+  if [[ -z $target || ! -d $target ]]; then
+    usbkey_key_state_set present || true
+    usbkey_log "USB key present but $USBKEY_LOG_NAME could not be written (no writable mount)"
+    return 1
+  fi
+
+  local ok=0 line
+  {
+    if (( had_pending )); then
+      while IFS= read -r line; do
+        [[ -n $line ]] && printf '%s REMOVED\n' "$line"
+      done <"$pending"
+    fi
+    printf '%s INSERTED\n' "$now"
+  } >>"$target/$USBKEY_LOG_NAME" && ok=1
+
+  if (( ok )); then
+    sync -- "$target/$USBKEY_LOG_NAME" 2>/dev/null || sync
+  fi
+  if (( own )); then
+    umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+    rmdir "$mnt" 2>/dev/null || true
+  fi
+  usbkey_key_state_set present || true
+  if (( ok )); then
+    rm -f -- "$pending"
+    usbkey_log "USB key inserted (logged on the flash drive)"
+    return 0
+  fi
+  usbkey_log "USB key present but $USBKEY_LOG_NAME could not be written"
+  return 1
+}
+
 # Return 0 when the enrolled partition is present and its keyfile matches the
 # stored SHA-256. Does not touch the mark.
 key_is_valid() {
@@ -67,8 +143,16 @@ key_is_valid() {
 }
 
 verify_and_mark() {
+  local had=0
+  [[ -f $USBKEY_RUN/present ]] && had=1
   if key_is_valid; then
-    write_flag && return 0
+    if write_flag; then
+      if (( !had )); then
+        append_usb_log "$(usbkey_now)" || true
+      fi
+      return 0
+    fi
+    return 1
   fi
   clear_flag
   usbkey_log "USB key not verified (device=$USBKEY_DEV_DIR/$USB_UUID)"
@@ -83,12 +167,18 @@ reconcile() {
   [[ -f $USBKEY_RUN/present ]] && had=1
 
   if key_is_valid; then
-    write_flag && return 0
+    if write_flag; then
+      if (( !had )); then
+        append_usb_log "$(usbkey_now)" || true
+      fi
+      return 0
+    fi
     return 1
   fi
   clear_flag
   if (( had )); then
-    usbkey_log "USB key removed; key mark cleared"
+    usbkey_record_removal "$(usbkey_now)" || true
+    usbkey_log "USB key removed; key mark cleared; user password required on next boot"
     return 10
   fi
   return 0
@@ -105,7 +195,8 @@ remove_key() {
   [[ -f $USBKEY_RUN/present ]] && had=1
   clear_flag
   if (( had )); then
-    usbkey_log "USB key removed; key mark cleared"
+    usbkey_record_removal "$(usbkey_now)" || true
+    usbkey_log "USB key removed; key mark cleared; user password required on next boot"
     return 10
   fi
   return 0

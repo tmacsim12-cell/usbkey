@@ -1,0 +1,50 @@
+#!/bin/bash
+# Started at boot as a simple service. When the drive was removed, the next
+# boot asks for the user password instead of autologging in. Wait until a
+# graphical user session appears (which on a gated boot means the user signed
+# in through greetd with their password) while the verified USB key is present,
+# then clear the requirement and restore the original autologin configuration.
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# shellcheck source=/dev/null
+. /usr/local/lib/usbkey/usbkey-common.sh
+
+[[ -f $USBKEY_ETC/enabled ]] || exit 0
+usbkey_require_password_pending || exit 0
+usbkey_config_load || exit 0
+
+while :; do
+  if [[ -n $(usbkey_active_sessions | head -n1) ]]; then
+    /usr/local/lib/usbkey/usbkey-udev add >/dev/null 2>&1 || true
+    if /usr/local/lib/usbkey/usbkey-check >/dev/null 2>&1; then
+      break
+    fi
+  fi
+  sleep 1
+done
+
+# A boot is only allowed to clear the requirement if usbkey-pre confirmed
+# that autologin was disabled for it.
+if [[ ! -e $USBKEY_RUN/gated ]]; then
+  usbkey_log "password-required session seen without gated-boot marker; requirement kept"
+  exit 0
+fi
+
+backup=$USBKEY_STATE_DIR/greetd-config.autologin
+config=$USBKEY_GREETD_CONFIG
+
+usbkey_require_password_clear
+if [[ -f $backup ]]; then
+  tmp=${config}.usbkey.new
+  if cp -a -- "$backup" "$tmp" && chmod 644 -- "$tmp" && mv -f -- "$tmp" "$config"; then
+    rm -f -- "$backup"
+    usbkey_log "greeter autologin configuration restored"
+  else
+    rm -f -- "$tmp"
+    usbkey_log "WARNING: could not restore greeter autologin from $backup"
+  fi
+fi
+rm -f -- "$USBKEY_RUN/gated" 2>/dev/null || true
+usbkey_log "user password confirmed on gated boot; subsequent boots may autologin again"
+exit 0
