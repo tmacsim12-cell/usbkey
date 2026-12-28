@@ -9,7 +9,8 @@
 
 1. **Физический доступ к уже включённому компьютеру.** Если вытащить флешку,
    графическая сессия блокируется; без проверенной флешки пароль на экране
-   блокировки не принимается.
+   блокировки не принимается (в Windows рабочий стол блокируется снова, пока
+   флешки нет).
 2. **Запуск графической сессии без флешки.** Если диск открыли вручную паролем
    LUKS, `usbkey-guard` блокирует сессию; PAM-гейт не даёт её разблокировать без
    флешки.
@@ -21,7 +22,11 @@
 5. **Журнал событий.** Вставки и извлечения сохраняются на самой флешке в
    `/usbkey.log` и в системном журнале.
 6. **Восстановимость.** Потеря/поломка флешки не должна означать потерю данных:
-   пароль LUKS, TTY и `usbkey disable` остаются доступными.
+   пароль LUKS (в Windows — ключ восстановления BitLocker), TTY / аварийный
+   администратор и `disable` остаются доступными.
+7. **Два независимых профиля.** Arch Linux (Omarchy, чистый Arch и производные)
+   и Windows 10/11 поддерживаются отдельно, со своими ключами, конфигурацией и
+   состоянием; один ключ/профиль не должен разделяться между ОС.
 
 ### Что НЕ является целью
 
@@ -44,40 +49,77 @@
 
 ## 2. Поток данных при загрузке
 
+Arch Linux поддерживает три варианта initramfs и несколько загрузчиков:
+
 ```text
-UEFI → Limine (UKI) ── cmdline: cryptkey=UUID=<usb-uuid>:vfat:/usbkey.key
-                     └─ initramfs: udev → usbkey-wait → encrypt → …
+UEFI → загрузчик (Limine / GRUB / systemd-boot)
+       ├─ mkinitcpio encrypt:
+       │    cmdline: cryptkey=UUID=<usb>:vfat:/usbkey.key
+       │    initramfs: ... → usbkey-wait → encrypt → …
+       ├─ mkinitcpio sd-encrypt:
+       │    cmdline: rd.luks.key=<luks>=/usbkey.key:UUID=<usb>
+       │             rd.luks.options=<luks>=keyfile-timeout=20s
+       │             rd.luks.name=<luks>=<mapper> (если ещё нет)
+       │    initramfs: ... → usbkey-wait → sd-encrypt → …
+       └─ dracut:
+            systemd-cryptsetup — те же rd.luks.key/options;
+            shell-dracut — rd.luks.key=/usbkey.key:UUID=<usb>:UUID=<luks>
+                           + rd.luks.key.tout=3
+            /etc/dracut.conf.d/50-usbkey.conf добавляет USB/vfat модули
 ```
 
-1. `omarchy-boot-cmdline set usbkey "cryptkey=UUID=<uuid>:vfat:/usbkey.key"`
-   добавляет параметр в загрузочную строку Limine.
-2. `50-usbkey.conf` в `/etc/mkinitcpio.conf.d/` вставляет хук `usbkey-wait`
-   непосредственно **перед** `encrypt` (хуки выполняются в порядке `HOOKS`).
-3. `usbkey-wait` до 20 секунд ждёт появления `/dev/disk/by-uuid/<uuid>` (или
-   нахождения раздела через `blkid`). Хук **всегда возвращает success**.
-4. Штатный busybox-хук `encrypt` разбирает `cryptkey=` как
-   `<устройство>:<fstype>:<путь>`, монтирует vfat-раздел, читает `/usbkey.key`
-   и пытается открыть LUKS. Если ключ не подошёл или флешки нет — `encrypt`
-   переходит к обычному запросу пароля.
-5. Перед `greetd` сервис `usbkey-pre` смотрит постоянный флаг
-   `/var/lib/usbkey/require-password`. Если флаг есть, он сохраняет исходный
-   `/etc/greetd/config.toml` в `/var/lib/usbkey/greetd-config.autologin` и
-   запускает `omarchy-system-login --no-autologin`, а затем создаёт
-   `/run/usbkey/gated`. Автологин на этой загрузке не выполняется.
-6. Пользователь входит через `greetd` по паролю (PAM-гейт `usbkey-check`
-   по-прежнему требует вставленную проверенную флешку). Сервис
-   `usbkey-first-login` ждёт появления активной Wayland-сессии и проверенной
-   флешки, после чего снимает флаг, возвращает сохранённый
-   `config.toml` и разрешает автологин в следующие загрузки.
+1. Команда `usbkey enroll` определяет активный initramfs по `HOOKS=` в
+   `/etc/mkinitcpio.conf{,.d}` или по наличию dracut, и формирует
+   `BOOT_PARAMS`. Если установлены инструменты Omarchy
+   (`omarchy-boot-cmdline`/`omarchy-boot-rebuild`), используется их API;
+   иначе — generic-правки: `/etc/cmdline.d/50-usbkey.conf` (когда есть каталог
+   `/etc/cmdline.d`) или `/etc/kernel/cmdline`, drop-in
+   `/etc/limine-entry-tool.d/usbkey.conf` либо статический `/boot/limine.conf`,
+   `GRUB_CMDLINE_LINUX_DEFAULT` в `/etc/default/grub`, строки `options` в
+   `/boot/loader/entries/*.conf` и `/efi/loader/entries/*.conf`. После правок
+   вызываются `mkinitcpio -P` либо `dracut --force --regenerate-all`, затем
+   `grub-mkconfig`/`limine-update` при наличии.
+2. Для mkinitcpio `50-usbkey.conf` в `/etc/mkinitcpio.conf.d/` вставляет хук
+   `usbkey-wait` непосредственно **перед** `encrypt` или `sd-encrypt` (хуки
+   выполняются в порядке `HOOKS`). Для dracut отдельный хук не нужен.
+3. `usbkey-wait` до 20 секунд ждёт появления раздела флешки, извлекая UUID из
+   `cryptkey=...UUID=...` (busybox) или `rd.luks.key=...:UUID=...`
+   (systemd/dracut), и **всегда возвращает success**. В `sd-encrypt`/dracut
+   ожидание ключевого файла дополнительно обеспечивает
+   `keyfile-timeout=20s` / `rd.luks.key.tout`.
+4. Дальше работает штатный initramfs: `encrypt` читает `cryptkey=`, а
+   `sd-encrypt`/dracut — `rd.luks.key`. Если ключ не подошёл или флешки нет,
+   загрузка переходит к обычному запросу пароля LUKS.
+5. Перед display manager (`greetd`, SDDM, GDM, LightDM, ...) сервис
+   `usbkey-pre` смотрит постоянный флаг `/var/lib/usbkey/require-password`.
+   Если флаг есть, он сохраняет исходную конфигурацию автологина:
+   - greetd/Omarchy — копия `/etc/greetd/config.toml` и
+     `omarchy-system-login --no-autologin` при наличии;
+   - обычный greetd — удаление секции `[initial_session]`;
+   - SDDM — drop-in `99-usbkey-gate.conf` с пустым `User=`;
+   - GDM — резервная копия `custom.conf` и `AutomaticLoginEnable=false`/`TimedLoginEnable=false`;
+   - LightDM — drop-in с пустым `autologin-user=`.
+   Учитывается только активный display manager (`display-manager.service` или
+   `systemctl is-enabled`). Затем создаётся `/run/usbkey/gated`; автологин на
+   этой загрузке не выполняется.
+6. Пользователь входит по паролю (PAM-гейт `usbkey-check` требует
+   вставленную проверенную флешку). Сервис `usbkey-first-login` ждёт появления
+   активной графической сессии (Wayland или X11) и проверенной флешки, после
+   чего снимает флаг, восстанавливает исходный автологин и разрешает его в
+   следующие загрузки.
 
-### Почему именно `cryptkey=` + busybox `encrypt`
+### Почему `cryptkey=` / `rd.luks.key=` и выбранные хуки
 
-- В этой конфигурации Omarchy уже использует busybox-хук `encrypt` (а не
-  `sd-encrypt`). Он умеет читать ключ с vfat-раздела по параметру `cryptkey=`
+- busybox `encrypt` умеет читать ключ с vfat-раздела по параметру `cryptkey=`
   без изменения самого хука.
-- `usbkey` проверяет активные строки `HOOKS=(...)` и отказывается работать с
-  `sd-encrypt`, чтобы не сломать загрузку. Комментарии в drop-in-файлах
-  Omarchy, где упоминается `sd-encrypt`, не считаются активной конфигурацией.
+- systemd `sd-encrypt` и dracut используют стандартный синтаксис
+  `rd.luks.key=<LUKS UUID>=<файл>:<устройство>` (см.
+  `systemd-cryptsetup-generator(8)`), поэтому ключ-файл и флешка задаются без
+  патчей initramfs.
+- `usbkey` смотрит только активные строки `HOOKS=(...)`; комментарии в
+  drop-in-файлах Omarchy, где упоминается `sd-encrypt`, не считаются
+  конфигурацией. При смешанной установке приоритет у mkinitcpio-хуков
+  `sd-encrypt`/`encrypt`; если их нет — определяется dracut.
 
 ### Почему хук ожидания всегда возвращает 0
 
@@ -157,15 +199,25 @@ auth       requisite pam_exec.so quiet /usr/local/lib/usbkey/usbkey-check
 
 ### Какие сервисы закрываются
 
-- `omarchy-lock-password` — экран блокировки Omarchy shell (Quickshell) при
-  вводе пароля.
-- `omarchy-login` — вход `greetd`. При автологине `pam_authenticate` не
-  вызывается, поэтому автологин не ломается; при обычном входе без флешки
-  пароль не принимается.
-- `omarchy-lock-fingerprint` — необязательно, если файл существует на момент
-  `enroll`/`repair`: отпечаток пальца тоже не должен работать без флешки.
+Гейт добавляется только к **существующим** файлам из списка кандидатов;
+отсутствующие пропускаются, повторный `enroll`/`repair` ничего не дублирует.
 
-TTY (`login`, `system-login`) намеренно не изменяется.
+- **Omarchy:** `omarchy-lock-password` (экран блокировки Quickshell),
+  `omarchy-login` (сессии greetd), опционально `omarchy-lock-fingerprint`.
+  При автологине `pam_authenticate` не вызывается, поэтому автологин не
+  ломается; при обычном входе без флешки пароль не принимается.
+- **Дисплей-менеджеры:** `greetd`, `sddm`, `sddm-autologin`, `gdm-password`,
+  `gdm-autologin`, `gdm-fingerprint`, `gdm-smartcard`, `lightdm`,
+  `lightdm-autologin`, `ly`, `cosmic-greeter`, `regreet`.
+- **Экраны блокировки:** `swaylock`, `swaylock-effects`, `hyprlock`, `i3lock`,
+  `waylock`, `gtklock`, `xscreensaver`, `xfce4-screensaver`,
+  `mate-screensaver`, `cinnamon-screensaver`, `gnome-screensaver`,
+  `kscreenlocker`.
+
+TTY (`/etc/pam.d/login`, `system-login`) намеренно не изменяется. Если ни
+одного поддерживаемого файла нет, `usbkey_pam_apply` выводит предупреждение и
+пропускает PAM-гейт: блокировка через logind останется, но запрет входа без
+флешки на неизвестном окружении не гарантируется.
 
 ### Почему правки идемпотентны и как снимаются
 
@@ -176,10 +228,10 @@ TTY (`login`, `system-login`) намеренно не изменяется.
   (новые модули, сессии) сохраняются. Бэкап `<file>.usbkey.bak` создаётся один
   раз для ручного просмотра, но **никогда не восстанавливается автоматически**,
   чтобы не откатывать более новые правки Omarchy.
-- `usbkey-pam-watch.path` следит за `PathModified` для двух основных PAM-файлов
-  и запускает `usbkey repair --pam-only`. Это нужно потому, что
-  `omarchy-apply-lock` перезаписывает `omarchy-lock-password` при обновлениях
-  Omarchy, и без вотчера гейт мог бы пропасть после обновления.
+- `usbkey-pam-watch.path` следит за `PathModified` для всех PAM-файлов из
+  списка кандидатов и запускает `usbkey repair --pam-only`. Это нужно потому,
+  что обновления дистрибутива/Omarchy или переустановка display manager могут
+  перезаписать PAM-файл, и без вотчера гейт мог бы пропасть.
 
 ## 5. Обработка udev: почему systemd-сервис
 
@@ -206,21 +258,25 @@ TTY (`login`, `system-login`) намеренно не изменяется.
 
 ## 6. Boot guard
 
-`usbkey-guard.service` запускается на `multi-user.target` (после `greetd`) и:
+`usbkey-guard.service` запускается на `multi-user.target` (после display
+manager) и:
 
 1. сам выполняет `usbkey-udev add`, не полагаясь на то, что udev уже обработал
    событие;
 2. если `usbkey-check` проходит — выходит, ничего не делая;
-3. иначе ждёт появления активной Wayland-сессии (до 90 секунд) и пытается
-   заблокировать её через `omarchy-shell lock lock`;
+3. иначе ждёт появления активной графической сессии (Wayland или X11, до 90
+   секунд) и пытается заблокировать её: `omarchy-shell lock lock`, если он
+   установлен, и/или `loginctl lock-session <id>`;
 4. периодически (раз в 5 секунд) повторно проверяет ключ, чтобы медленное
    udev-событие при загрузке не вызвало ложную блокировку;
 5. считает сессию заблокированной по ответу `lock status` (`"locked":true`
-   или `"secure":true`).
+   или `"secure":true`) в Omarchy либо по `LockedHint=yes` в logind. Для
+   десктопов, не сообщающих состояние, после нескольких попыток прекращает
+   цикл с записью в журнал.
 
 Сессии ищутся через `loginctl list-sessions` с фильтром `Class=user`,
-`Type=wayland`, `State=active`, исключая `root` и `greeter`. Вызов
-`omarchy-shell` выполняется через `runuser` с минимальным окружением
+`Type=wayland|x11`, `State=active`, исключая `root` и `greeter`. Вызов
+Omarchy shell выполняется через `runuser` с минимальным окружением
 (`HOME`, `USER`, `LOGNAME`, `XDG_RUNTIME_DIR`, `OMARCHY_PATH`, `PATH`), потому
 что systemd-сервис не наследует окружение графической сессии.
 
@@ -243,7 +299,8 @@ TTY (`login`, `system-login`) намеренно не изменяется.
   - `pending-removal` — время извлечения, ещё не записанное на флешку;
   - `key-state` — `present`/`absent`, чтобы отличать настоящую вставку от
     обычной загрузки с уже вставленной флешкой;
-  - `greetd-config.autologin` — резервная копия исходного конфига `greetd` на
+  - `greetd-config.autologin`, `gdm-custom.autologin`/`gdm-custom.path`,
+    `sddm`/`lightdm` drop-in — резервная копия/правки исходного автологина на
     время одной «закрытой» загрузки.
 
 Когда `usbkey-verify` видит, что ранее отмеченная флешка исчезла
@@ -254,12 +311,12 @@ TTY (`login`, `system-login`) намеренно не изменяется.
 
 Почему пароль именно пользователя, а не LUKS: диск всё ещё расшифровывается
 ключом с флешки, а требование относится к входу в сессию. Автологин
-выключается до запуска `greetd`, поэтому сессия без пароля вообще не
+выключается до запуска display manager, поэтому сессия без пароля вообще не
 создаётся; `usbkey-first-login` снимает требование только при наличии
 маркера `/run/usbkey/gated` (доказательство, что `usbkey-pre` действительно
 выключил автологин) и проверенной флешки. Если `usbkey disable` вызван до
-входа по паролю, сохранённый `config.toml` восстанавливается в процессе
-отключения.
+входа по паролю, сохранённая конфигурация автологина восстанавливается в
+процессе отключения.
 
 ## 6b. Журнал вставок и извлечений
 
@@ -287,19 +344,25 @@ world-readable файлы и никогда не монтирует флешку
 
 ## 7. Блокировка при извлечении
 
-`usbkey-lock` находит активные Wayland-сессии и для каждой вызывает:
+`usbkey-lock` находит активные графические сессии (Wayland или X11). Для
+каждой вызывается:
 
 ```bash
+# если установлен Omarchy shell:
 runuser -u <user> -- env -i HOME=... USER=... LOGNAME=... \
   XDG_RUNTIME_DIR=/run/user/<uid> OMARCHY_PATH=/usr/share/omarchy \
   PATH=/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin \
   omarchy-shell lock lock
+# и всегда дополнительно стандартный сигнал logind:
+loginctl lock-session <session-id>
 ```
 
 `omarchy-shell` сам определяет дисплей по сокету `wayland-*` в
-`XDG_RUNTIME_DIR`, поэтому `WAYLAND_DISPLAY` не передаётся. Скрипт не падает,
-если сессий нет или одна из них уже закрывается (`|| true`), и возвращает
-успех, только если нашёл хотя бы одну сессию.
+`XDG_RUNTIME_DIR`, поэтому `WAYLAND_DISPLAY` не передаётся. На обычных Arch-
+десктопах без Omarchy остаётся `loginctl lock-session`; состояние проверяется
+через `LockedHint`. Скрипт не падает, если сессий нет или одна из них уже
+закрывается (`|| true`), и возвращает успех, только если нашёл хотя бы одну
+сессию.
 
 ## 8. Откат и безопасность изменений
 
@@ -316,33 +379,128 @@ runuser -u <user> -- env -i HOME=... USER=... LOGNAME=... \
   трогает LUKS, PAM, initramfs и загрузчик. Активация происходит только в
   `usbkey enroll`.
 
-## 9. Известные ограничения и компромиссы
+## 9. Известные ограничения и компромиссы (Linux)
 
-1. **Только busybox `encrypt` + Limine.** Для `sd-encrypt` нужен другой способ
-   передачи `cryptkey` (или `systemd-cryptenroll`), и текущий скрипт
+1. **Поддерживаемые initramfs:** mkinitcpio `encrypt`, mkinitcpio `sd-encrypt`,
+   dracut. Если активная конфигурация не распознана, `usbkey enroll`
    отказывается работать, чтобы не оставить систему незагружаемой.
-2. **Только Wayland-сессии Omarchy shell.** X11, TTY и другие окружения не
-   блокируются автоматически. Это соответствует целевой системе (Omarchy /
-   Hyprland / Quickshell), но не является универсальным решением для любых
-   дистрибутивов.
-3. **Флешка — один фактор, а не два.** Для разблокировки экрана нужны флешка
+2. **Загрузчики:** Omarchy-инструменты, generic drop-in `/etc/cmdline.d/` или
+   `/etc/kernel/cmdline`, Limine entry-tool/статический `limine.conf`, GRUB,
+   systemd-boot. Нестандартный загрузчик без одного из этих путей потребует
+   ручного добавления параметров `cryptkey=`/`rd.luks.*` в его конфигурацию.
+3. **PAM-гейт зависит от известных сервисов.** Нестандартный экран
+   входа/блокировки не будет закрыт, пока его PAM-файл не добавлен в
+   `USBKEY_PAM_LOGIN_CANDIDATES`/`USBKEY_PAM_LOCK_CANDIDATES`.
+4. **Блокировка сессии:** Omarchy shell блокируется своим API; для остальных
+   используется `loginctl lock-session` и `LockedHint`. Десктоп, игнорирующий
+   logind Lock или не поддерживающий блокировку, может не заблокироваться
+   (guard делает несколько попыток и пишет в журнал).
+5. **Флешка — один фактор, а не два.** Для разблокировки экрана нужны флешка
    **и** пароль пользователя; при загрузке флешка заменяет пароль LUKS. Если
    злоумышленник скопировал `/usbkey.key` с флешки, он сможет открыть диск без
    оригинала (но не разблокировать экран без пароля пользователя).
-4. **20-секундная задержка** при загрузке без флешки — плата за возможность
-   вставить её после включения.
-5. **Бэкап PAM-файлов** не является резервной копией для восстановления:
+6. **20-секундная задержка** при загрузке без флешки — плата за возможность
+   вставить её после включения. Для shell-режима dracut используется
+   `rd.luks.key.tout=3`.
+7. **Бэкап PAM-файлов** не является резервной копией для восстановления:
    `usbkey disable` возвращает файлы к рабочему виду удалением только своих
-   строк, не откатывая изменения Omarchy.
-6. **Извлечение при выключенном компьютере.** Пока компьютер выключен, udev
+   строк, не откатывая изменения дистрибутива.
+8. **Извлечение при выключенном компьютере.** Пока компьютер выключен, udev
    не работает. Если флешку вынули и оставили вынутой до следующей загрузки,
    это фиксируется (`usbkey-pre` видит отсутствие устройства при
    `key-state=present`). Если же флешку вынули и вставили обратно, пока
    компьютер был выключен, отличить это от непрерывного нахождения в разъёме
    невозможно никакими программными средствами: на накопителе не остаётся
    следа от самого факта отключения питания/шины.
-7. **Журнал на флешке не защищён от подделки.** Пользователь с физическим
+9. **Журнал на флешке не защищён от подделки.** Пользователь с физическим
    доступом к флешке может дописать или стереть `/usbkey.log`; это
    информационный журнал, а не доказательство для аудита безопасности.
    Системный журнал (`journalctl -t usbkey`) хранит независимую копию
    событий на диске.
+
+## 10. Профиль Windows (отдельная архитектура)
+
+Windows-профиль намеренно не делит ключ, конфиг или состояние с Linux:
+`windows/` устанавливается в `%ProgramData%\usbkey`, конфиг
+`config.json`, состояние `state\`, системный журнал `usbkey.log` и
+приложение-источник событий `usbkey`. Ключ на флешке — `usbkey.key` (64
+случайных байта), проверяется по SHA-256 и серийному номеру тома
+(`Win32_LogicalDisk.VolumeSerialNumber`).
+
+### Компоненты и поток
+
+```text
+Загрузка Windows
+  └─ usbkey-pre (SYSTEM, AtStartup)
+       ├─ ключ отсутствует, а key-state=present → фиксируется извлечение
+       └─ require-password есть → бэкап Winlogon autologon,
+          AutoAdminLogon=0 + gated
+  └─ usbkey-watch (SYSTEM, AtStartup, постоянный цикл)
+       ├─ ключ найден → пишет pending REMOVED + INSERTED в usbkey.log,
+       │                 key-state=present, снимает pending
+       └─ ключ пропал → pending-removal, require-password,
+                          key-state=absent, снимает present
+  └─ вход пользователя (без автологина, если gated)
+       ├─ usbkey-user-agent (при входе пользователя, обычные права)
+       │    ├─ ключа нет → LockWorkStation() в цикле (<1 с),
+       │    │               рабочий стол снова блокируется после попытки входа
+       │    └─ ключ есть → ничего не делает
+       └─ usbkey-first-login (при входе, SYSTEM)
+            └─ gated + ключ есть → снимает require-password/gated,
+                                    восстанавливает Winlogon autologon
+```
+
+- **SYSTEM-задачи** `usbkey-pre` и `usbkey-watch` регистрируются с
+  `RunLevel Highest` и запускаются до входа пользователя. `usbkey-watch`
+  перечитывает конфиг и завершается после `disable`.
+- **Per-user задача** `usbkey-user-agent` запускается при входе любого
+  пользователя (группа Users) с обычными правами; для `LockWorkStation` прав
+  администратора не требуется. Она читает только `config.json` (каталог
+  `%ProgramData%\usbkey` доступен Users на чтение), но не пишет в закрытый
+  `state` и не меняет HKLM.
+- **SYSTEM-задача** `usbkey-first-login` запускается при входе (AtLogOn,
+  SYSTEM) и ждёт проверенную флешку, если она ещё не вставлена; только она
+  снимает `require-password`/`gated` и восстанавливает автологин.
+- **Автологин.** Бэкапятся значения Winlogon `AutoAdminLogon`,
+  `DefaultUserName`, `DefaultDomainName`, `DefaultPassword`, `AutoLogonCount`.
+  На gated-загрузке `AutoAdminLogon=0`, `DefaultPassword`/`AutoLogonCount`
+  временно удаляются, после входа по паролю с проверенным ключом значения
+  восстанавливаются. Каталог состояния закрыт ACL: SYSTEM и Administrators.
+- **Журнал.** Вставка пишется сразу в `<USB>:\usbkey.log`; извлечение
+  ставится в очередь `pending-removal` и переносится на флешку при следующей
+  вставке (как в Linux). Параллельно события пишутся в
+  `%ProgramData%\usbkey\usbkey.log` и Application Event Log (источник
+  `usbkey`).
+- **BitLocker (опционально).** `-UseBitLocker` вызывает `manage-bde -protectors
+  -add <SystemDrive> -StartupKey <USB>:` после проверки, что защита BitLocker
+  включена. ID защитника сохраняется в `config.json`, при `disable` он
+  удаляется. Скрипт не удаляет существующие TPM/другие protectors и
+  предупреждает, если TPM остаётся; при строгом требовании USB его нужно
+  удалить вручную, сохранив ключ восстановления.
+
+### Ограничения Windows-профиля
+
+1. **Запрет разблокировки без флешки — агентский, не credential provider.**
+   `usbkey-user-agent` вызывает `LockWorkStation` каждые ~750 мс, пока ключа
+   нет. После ввода пароля без флешки рабочий стол блокируется снова, но между
+   разблокировкой и повторной блокировкой остаётся краткое окно (<1 с), в
+   отличие от `requisite` PAM-гейта в Linux. Это осознанный компромисс ради
+   отсутствия нативной COM-разработки credential provider.
+2. **BitLocker доступен не во всех редакциях Windows** (обычно Pro/Enterprise/
+   Education). `-UseBitLocker` требует заранее включённого шифрования;
+   `enroll` без флага не настраивает шифрование диска. Если остаётся TPM-
+   защитник, диск может загрузиться без флешки.
+3. **Windows-профиль проверен статически и офлайн-тестами** (`tests/
+   test-windows.ps1`: парсинг `.ps1`, конфиг, состояние, журнал); реальные
+   registry/Winlogon, BitLocker, планировщик задач и блокировка рабочего стола
+   требуют живой Windows 10/11 и должны проверяться на тестовом ПК.
+4. **Форматирование:** Windows `Format-Volume -FileSystem FAT32` не форматирует
+   тома больше 32 ГБ; для больших флешек нужно заранее подготовить FAT32
+   вручную.
+5. **Извлечение при выключенном компьютере** обнаруживается по отсутствию
+   флешки на момент следующей загрузки (`usbkey-pre`/`usbkey-watch`), как и в
+   Linux; вынуть и вставить обратно за время выключения невозможно отличить
+   от непрерывного присутствия.
+6. **Safe mode / аварийный администратор** остаётся способом восстановления;
+   при потере флешки и пароля администратора доступ к системе может быть
+   потерян — храните ключ восстановления BitLocker и резервную учётную запись.

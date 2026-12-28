@@ -1,5 +1,7 @@
 #!/bin/bash
-# usbkey — turn a USB flash drive into the key that unlocks this Omarchy computer.
+# usbkey — turn a USB flash drive into the key that unlocks this Arch Linux computer.
+# Works on Omarchy, plain Arch and Arch derivatives (Limine, GRUB, systemd-boot;
+# mkinitcpio encrypt/sd-encrypt or dracut; greetd, SDDM, GDM or LightDM).
 #
 #   sudo usbkey enroll [--device /dev/sdX]  prepare a USB stick and enable the key
 #   sudo usbkey status                      show the current configuration
@@ -27,6 +29,12 @@ PRE_UNIT=usbkey-pre.service
 FIRST_LOGIN_UNIT=usbkey-first-login.service
 WATCH_PATH_UNIT=usbkey-pam-watch.path
 WATCH_SERVICE_UNIT=usbkey-pam-watch.service
+
+# Filled during enroll/repair/disable.
+init_kind=""
+luks_uuid=""
+BOOT_PARAMS=""
+BOOT_ARGS=()
 
 die() {
   echo "usbkey: $*" >&2
@@ -71,18 +79,15 @@ check_installed() {
 check_environment() {
   local c
   for c in lsblk blkid parted mkfs.vfat wipefs cryptsetup sha256sum mount umount udevadm logger findmnt seq sleep \
-    omarchy-boot-cmdline omarchy-boot-rebuild runuser loginctl systemctl; do
+    runuser loginctl systemctl; do
     command -v "$c" >/dev/null 2>&1 || die "required command not found: $c"
   done
-  local cmdline hook_lines
-  cmdline=$(</proc/cmdline)
-  hook_lines=$(grep -hE '^[[:space:]]*HOOKS(\+)?=\(' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null || true)
-  # The comments in Omarchy's drop-ins mention sd-encrypt; only active HOOKS
-  # assignments count, and this machine's busybox line has "block encrypt".
-  if ! grep -qE 'block[[:space:]]+encrypt([[:space:]]|$)' <<<"$hook_lines"; then
-    die "unsupported initramfs: expected the busybox encrypt hook (this Omarchy install uses it)"
+  if ! init_kind=$(usbkey_initramfs_kind); then
+    die "unsupported initramfs: expected mkinitcpio with the 'encrypt' or 'sd-encrypt' hook, or dracut"
   fi
-  [[ " $cmdline " == *" cryptdevice="* ]] || die "the root filesystem is not LUKS-encrypted (no cryptdevice= in /proc/cmdline)"
+  if ! detect_luks_device >/dev/null; then
+    die "the root filesystem is not LUKS-encrypted or its LUKS device could not be determined"
+  fi
 }
 
 detect_luks_device() {
@@ -95,25 +100,133 @@ detect_luks_device() {
   printf '%s\n' "$dev"
 }
 
+detect_luks_uuid() {
+  local dev=$1 uuid
+  uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null || true)
+  [[ -n $uuid ]] || return 1
+  printf '%s\n' "$uuid"
+}
+
+detect_root_mapper() {
+  local src
+  src=$(findmnt -no SOURCE / 2>/dev/null || true)
+  src=${src%%\[*}
+  if [[ $src == /dev/mapper/* ]]; then
+    printf '%s\n' "${src##*/}"
+  fi
+}
+
 list_usb_disks() {
   lsblk -dnpo NAME,TRAN,TYPE,SIZE,MODEL 2>/dev/null | awk '$2 == "usb" && $3 == "disk" { print $1 }'
 }
 
+omarchy_boot_available() {
+  command -v omarchy-boot-cmdline >/dev/null 2>&1 && command -v omarchy-boot-rebuild >/dev/null 2>&1
+}
+
+# Build the kernel parameters for the detected initramfs kind into BOOT_ARGS
+# and the space-separated BOOT_PARAMS string.
+build_boot_params() {
+  local kind=$1 luks=$2 usb=$3 mapper=${4:-} current
+  current=" $(<"${USBKEY_PROC_CMDLINE:-/proc/cmdline}") "
+  BOOT_ARGS=()
+  case $kind in
+    encrypt)
+      BOOT_ARGS+=("cryptkey=UUID=$usb:vfat:/$USBKEY_KEYFILE_NAME")
+      ;;
+    sd-encrypt | dracut)
+      if [[ $kind == dracut ]] && ! usbkey_dracut_uses_systemd; then
+        BOOT_ARGS+=("rd.luks.key=/$USBKEY_KEYFILE_NAME:UUID=$usb:UUID=$luks")
+        BOOT_ARGS+=("rd.luks.key.tout=3")
+      else
+        if [[ -n $mapper ]] && ! grep -qE '(^| )rd\.luks\.(name|uuid)=' <<<"$current"; then
+          BOOT_ARGS+=("rd.luks.name=$luks=$mapper")
+        fi
+        BOOT_ARGS+=("rd.luks.key=$luks=/$USBKEY_KEYFILE_NAME:UUID=$usb")
+        BOOT_ARGS+=("rd.luks.options=$luks=keyfile-timeout=20s")
+      fi
+      ;;
+    *)
+      die "unsupported initramfs kind: $kind"
+      ;;
+  esac
+  BOOT_PARAMS="${BOOT_ARGS[*]}"
+}
+
+apply_boot_params() {
+  if omarchy_boot_available; then
+    omarchy-boot-cmdline set "$CMDLINE_GROUP" "${BOOT_ARGS[@]}"
+  else
+    usbkey_boot_add_params "$BOOT_PARAMS"
+  fi
+}
+
+clear_boot_params() {
+  local params=$1
+  if command -v omarchy-boot-cmdline >/dev/null 2>&1; then
+    omarchy-boot-cmdline unset "$CMDLINE_GROUP" >/dev/null 2>&1 || true
+  else
+    usbkey_boot_remove_params "$params"
+  fi
+}
+
+rebuild_boot() {
+  local kind=$1
+  if command -v omarchy-boot-rebuild >/dev/null 2>&1; then
+    omarchy-boot-rebuild
+  else
+    usbkey_boot_rebuild "$kind"
+  fi
+}
+
+boot_cmdline_show() {
+  if command -v omarchy-boot-cmdline >/dev/null 2>&1; then
+    omarchy-boot-cmdline get "$CMDLINE_GROUP" 2>/dev/null || true
+  elif [[ -n $USB_BOOT_PARAMS ]]; then
+    printf '%s\n' "$USB_BOOT_PARAMS"
+  fi
+}
+
+config_set() {
+  local key=$1 value=$2 file=$USBKEY_ETC/config
+  local tmp="${file}.new"
+  [[ -f $file ]] || return 1
+  awk -v k="$key" -v v="$value" '
+    BEGIN { done = 0 }
+    index($0, k "=") == 1 { print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$file" >"$tmp" || { rm -f -- "$tmp"; return 1; }
+  chmod 600 -- "$tmp"
+  chown root:root "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$file"
+}
+
 write_mkinitcpio_dropin() {
-  install -d -m 755 /etc/mkinitcpio.conf.d
+  install -d -m 755 "${MKINITCPIO_DROPIN%/*}"
   cat >"$MKINITCPIO_DROPIN" <<'EOF'
-# Managed by usbkey: insert the usbkey-wait hook right before encrypt so the
-# flash drive may be plugged in after power-on, until the wait times out.
+# Managed by usbkey: insert the usbkey-wait hook right before encrypt (busybox)
+# or sd-encrypt (systemd) so the flash drive may be plugged in after power-on,
+# until the wait times out.
 _usbkey_hooks=()
 for _usbkey_h in "${HOOKS[@]}"; do
   [[ $_usbkey_h == usbkey-wait ]] && continue
-  [[ $_usbkey_h == encrypt ]] && _usbkey_hooks+=(usbkey-wait)
+  [[ $_usbkey_h == encrypt || $_usbkey_h == sd-encrypt ]] && _usbkey_hooks+=(usbkey-wait)
   _usbkey_hooks+=("$_usbkey_h")
 done
 HOOKS=("${_usbkey_hooks[@]}")
 unset _usbkey_hooks _usbkey_h
 EOF
   chmod 644 "$MKINITCPIO_DROPIN"
+}
+
+write_dracut_conf() {
+  install -d -m 755 "${USBKEY_DRACUT_CONF%/*}"
+  cat >"$USBKEY_DRACUT_CONF" <<'EOF'
+# Managed by usbkey: make the USB key partition readable in the initramfs.
+force_drivers+=" usb_storage uas xhci_pci xhci_hcd ehci_pci ehci_hcd vfat nls_cp437 nls_iso8859-1 "
+EOF
+  chmod 644 "$USBKEY_DRACUT_CONF"
 }
 
 write_udev_rule() {
@@ -157,10 +270,10 @@ rollback_enroll() {
   rm -f -- "$USBKEY_RUN/present" "$USBKEY_RUN/.present.new" "$USBKEY_RUN/gated"
   rm -rf -- "$USBKEY_STATE_DIR"
   if (( boot_touched )); then
-    rm -f -- "$MKINITCPIO_DROPIN"
-    omarchy-boot-cmdline unset "$CMDLINE_GROUP" >/dev/null 2>&1
-    if ! omarchy-boot-rebuild >/dev/null 2>&1; then
-      echo "usbkey: boot image rebuild failed during rollback; run: sudo omarchy-boot-rebuild" >&2
+    rm -f -- "$MKINITCPIO_DROPIN" "$USBKEY_DRACUT_CONF"
+    clear_boot_params "${BOOT_PARAMS:-cryptkey=UUID=${USB_UUID:-}:vfat:/$USBKEY_KEYFILE_NAME}" >/dev/null 2>&1 || true
+    if ! rebuild_boot "${init_kind:-}" >/dev/null 2>&1; then
+      echo "usbkey: boot image/loader rebuild failed during rollback; run it manually (mkinitcpio -P, dracut --regenerate-all, grub-mkconfig or limine-update)" >&2
     fi
   fi
   if (( luks_added )); then
@@ -218,6 +331,7 @@ do_enroll() {
   fi
 
   luks_dev=$(detect_luks_device) || die "could not determine the LUKS device under /"
+  luks_uuid=$(detect_luks_uuid "$luks_dev") || die "could not read the UUID of the LUKS device $luks_dev"
 
   local dev
   if [[ -z $enroll_device ]]; then
@@ -335,6 +449,7 @@ do_enroll() {
     luks_slot=""
 
   info "Saving configuration..."
+  build_boot_params "$init_kind" "$luks_uuid" "$usb_uuid" "$(detect_root_mapper || true)"
   install -d -m 755 -o root -g root "$USBKEY_ETC"
   cat >"$USBKEY_ETC/config" <<EOF
 UUID=$usb_uuid
@@ -342,7 +457,10 @@ KEYFILE=/$USBKEY_KEYFILE_NAME
 KEY_SHA256=$usb_sha
 LUKS_DEV=$luks_dev
 LUKS_SLOT=$luks_slot
-INITRAMFS_HOOK=encrypt
+LUKS_UUID=$luks_uuid
+INITRAMFS_HOOK=$init_kind
+INITRAMFS_KIND=$init_kind
+BOOT_PARAMS=$BOOT_PARAMS
 EOF
   chown root:root "$USBKEY_ETC/config"
   chmod 600 "$USBKEY_ETC/config"
@@ -361,18 +479,24 @@ EOF
   udev_touched=1
   write_udev_rule "$usb_uuid"
 
-  info "Configuring the boot-time unlock..."
+  info "Configuring the boot-time unlock ($init_kind)..."
   boot_touched=1
-  write_mkinitcpio_dropin
-  omarchy-boot-cmdline set "$CMDLINE_GROUP" "cryptkey=UUID=$usb_uuid:vfat:/$USBKEY_KEYFILE_NAME"
+  if [[ $init_kind == dracut ]]; then
+    rm -f -- "$MKINITCPIO_DROPIN"
+    write_dracut_conf
+  else
+    rm -f -- "$USBKEY_DRACUT_CONF"
+    write_mkinitcpio_dropin
+  fi
+  apply_boot_params
 
   services_touched=1
   systemctl daemon-reload
   systemctl enable "$GUARD_UNIT" "$PRE_UNIT" "$FIRST_LOGIN_UNIT" "$WATCH_PATH_UNIT" >/dev/null
   systemctl start "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
 
-  info "Rebuilding boot images (this takes a moment)..."
-  omarchy-boot-rebuild
+  info "Rebuilding initramfs and boot loader configuration (this takes a moment)..."
+  rebuild_boot "$init_kind"
 
   info "Verifying the live USB key..."
   "$USBKEY_LIB/usbkey-udev" add || true
@@ -384,14 +508,14 @@ EOF
   echo
   echo "USB KEY ENABLED."
   echo "  - Keep this USB flash drive inserted before turning the computer on:"
-  echo "    the disk then unlocks and Omarchy signs in by itself."
-  echo "  - If it is not inserted, boot waits 20 s and then asks for your disk"
-  echo "    encryption passphrase (the emergency way in)."
-  echo "  - Pulling the flash drive out locks the screen; without it the lock"
-  echo "    screen refuses to unlock. Unlock with the USB inserted + password."
+  echo "    the disk then unlocks without a passphrase."
+  echo "  - If it is not inserted, boot asks for your disk encryption"
+  echo "    passphrase after the USB wait (the emergency way in)."
+  echo "  - Pulling the flash drive out locks the graphical session; the PAM gate"
+  echo "    on the lock screen refuses to unlock without the USB key."
   echo "  - After the flash drive was removed, the next boot with it inserted"
-  echo "    skips autologin and asks for your user password once; later boots"
-  echo "    with the flash drive inserted autologin again."
+  echo "    skips graphical autologin and asks for your user password once;"
+  echo "    later boots with the flash drive inserted autologin again."
   echo "  - Insertions and removals are logged in /$USBKEY_LOG_NAME on the flash"
   echo "    drive and in the system journal (journalctl -t usbkey)."
   echo "  - TTY login (Ctrl+Alt+F2) still uses your password, so you can run"
@@ -431,18 +555,10 @@ do_disable() {
   systemctl stop "$WATCH_SERVICE_UNIT" >/dev/null 2>&1 || true
   rm -f -- "$USBKEY_ETC/enabled"
 
-  # If a gated boot disabled greeter autologin and never reached a password
-  # login, put the original greetd configuration back before forgetting state.
-  if [[ -f $USBKEY_STATE_DIR/greetd-config.autologin && -d ${USBKEY_GREETD_CONFIG%/*} ]]; then
-    if cp -a -- "$USBKEY_STATE_DIR/greetd-config.autologin" "$USBKEY_GREETD_CONFIG.usbkey.new" &&
-      chmod 644 -- "$USBKEY_GREETD_CONFIG.usbkey.new" &&
-      mv -f -- "$USBKEY_GREETD_CONFIG.usbkey.new" "$USBKEY_GREETD_CONFIG"; then
-      info "Restored the original greetd autologin configuration."
-    else
-      rm -f -- "$USBKEY_GREETD_CONFIG.usbkey.new"
-      echo "usbkey: warning: could not restore $USBKEY_GREETD_CONFIG from $USBKEY_STATE_DIR/greetd-config.autologin" >&2
-    fi
-  fi
+  # If a gated boot disabled graphical autologin and never reached a password
+  # login, put the original configuration back before forgetting state.
+  info "Restoring the autologin configuration (if changed)..."
+  usbkey_autologin_restore
 
   info "Removing the PAM gates..."
   usbkey_pam_strip
@@ -456,12 +572,14 @@ do_disable() {
   rmdir "$USBKEY_RUN" 2>/dev/null || true
 
   info "Removing the boot-time unlock configuration..."
-  rm -f -- "$MKINITCPIO_DROPIN"
-  omarchy-boot-cmdline unset "$CMDLINE_GROUP"
+  local boot_kind=${USB_INITRAMFS_KIND:-${USB_INITRAMFS_HOOK:-encrypt}}
+  local boot_params=${USB_BOOT_PARAMS:-cryptkey=UUID=$USB_UUID:vfat:/$USBKEY_KEYFILE_NAME}
+  rm -f -- "$MKINITCPIO_DROPIN" "$USBKEY_DRACUT_CONF"
+  clear_boot_params "$boot_params"
   rm -rf -- "$USBKEY_ETC"
 
-  info "Rebuilding boot images (this takes a moment)..."
-  omarchy-boot-rebuild
+  info "Rebuilding initramfs and boot loader configuration (this takes a moment)..."
+  rebuild_boot "$boot_kind"
 
   echo
   echo "usbkey disabled. The computer asks for the disk passphrase at boot again,"
@@ -490,14 +608,34 @@ do_repair() {
     return 0
   fi
 
+  local kind=${USB_INITRAMFS_KIND:-${USB_INITRAMFS_HOOK:-}}
+  [[ -n $kind ]] || kind=$(usbkey_initramfs_kind) || die "could not determine the initramfs kind"
+  local luks
+  luks=${USB_LUKS_UUID:-}
+  if [[ -z $luks && -n $USB_LUKS_DEV && -b $USB_LUKS_DEV ]]; then
+    luks=$(detect_luks_uuid "$USB_LUKS_DEV") || die "could not read the UUID of $USB_LUKS_DEV"
+  fi
+  [[ -n $luks ]] || die "LUKS UUID is not recorded in $USBKEY_ETC/config; re-enroll or add LUKS_UUID manually"
+  build_boot_params "$kind" "$luks" "$USB_UUID" "$(detect_root_mapper || true)"
+
   write_udev_rule "$USB_UUID"
-  write_mkinitcpio_dropin
-  omarchy-boot-cmdline set "$CMDLINE_GROUP" "cryptkey=UUID=$USB_UUID:vfat:/$USBKEY_KEYFILE_NAME"
+  if [[ $kind == dracut ]]; then
+    rm -f -- "$MKINITCPIO_DROPIN"
+    write_dracut_conf
+  else
+    rm -f -- "$USBKEY_DRACUT_CONF"
+    write_mkinitcpio_dropin
+  fi
+  config_set LUKS_UUID "$luks"
+  config_set INITRAMFS_HOOK "$kind"
+  config_set INITRAMFS_KIND "$kind"
+  config_set BOOT_PARAMS "$BOOT_PARAMS"
+  apply_boot_params
   systemctl daemon-reload
   systemctl enable "$GUARD_UNIT" "$PRE_UNIT" "$FIRST_LOGIN_UNIT" "$WATCH_PATH_UNIT" >/dev/null
   systemctl start "$WATCH_PATH_UNIT" >/dev/null 2>&1 || true
-  info "Rebuilding boot images (this takes a moment)..."
-  omarchy-boot-rebuild
+  info "Rebuilding initramfs and boot loader configuration (this takes a moment)..."
+  rebuild_boot "$kind"
   "$USBKEY_LIB/usbkey-udev" add || true
   echo "usbkey repaired."
 }
@@ -526,17 +664,21 @@ do_status() {
   else
     echo "LUKS device  : ${USB_LUKS_DEV:-?} (not found)"
   fi
-  echo "Boot cmdline : $(omarchy-boot-cmdline get "$CMDLINE_GROUP" 2>/dev/null || true)"
-  local name file
-  for name in "${USBKEY_PAM_REQUIRED[@]}" "${USBKEY_PAM_OPTIONAL[@]}"; do
+  echo "Boot cmdline : $(boot_cmdline_show)"
+  echo "Initramfs    : ${USB_INITRAMFS_KIND:-${USB_INITRAMFS_HOOK:-unknown}}"
+  local name file gated
+  gated=0
+  while IFS= read -r name; do
     file=$USBKEY_PAM_DIR/$name
     [[ -f $file ]] || continue
+    gated=1
     if grep -qF "$USBKEY_PAM_CHECK" "$file"; then
       echo "PAM gate     : $name (on)"
     else
       echo "PAM gate     : $name (OFF)"
     fi
-  done
+  done < <(printf '%s\n' "${USBKEY_PAM_LOGIN_CANDIDATES[@]}" "${USBKEY_PAM_LOCK_CANDIDATES[@]}")
+  (( gated )) || echo "PAM gate     : no supported display manager or lock screen found"
   if [[ -f $USBKEY_RULES_FILE ]]; then echo "udev rule    : present"; else echo "udev rule    : MISSING"; fi
   if [[ -f /etc/systemd/system/usbkey-udev.service ]]; then
     echo "Udev service : installed (oneshot, restarted by the udev rule)"
@@ -553,8 +695,13 @@ do_status() {
     echo "Next boot    : autologin (when the USB key is inserted)"
   fi
   echo "USB log      : /$USBKEY_LOG_NAME on the USB partition"
-  if [[ -f $MKINITCPIO_DROPIN ]]; then echo "Initramfs    : configured"; else echo "Initramfs    : MISSING"; fi
-  if [[ -f /etc/initcpio/hooks/usbkey-wait ]]; then echo "Initcpio hook: present"; else echo "Initcpio hook: MISSING"; fi
+  local kind=${USB_INITRAMFS_KIND:-${USB_INITRAMFS_HOOK:-}}
+  if [[ $kind == dracut ]]; then
+    if [[ -f $USBKEY_DRACUT_CONF ]]; then echo "Initramfs cfg: configured ($kind)"; else echo "Initramfs cfg: MISSING"; fi
+  else
+    if [[ -f $MKINITCPIO_DROPIN ]]; then echo "Initramfs cfg: configured ($kind)"; else echo "Initramfs cfg: MISSING"; fi
+    if [[ -f /etc/initcpio/hooks/usbkey-wait ]]; then echo "Initcpio hook: present"; else echo "Initcpio hook: MISSING"; fi
+  fi
 }
 
 case "${1:-help}" in

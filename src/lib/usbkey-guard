@@ -1,8 +1,9 @@
 #!/bin/bash
 # Boot guard: if the desktop session started without the verified USB key
 # (for example after typing the LUKS passphrase because the stick was not
-# inserted), lock the session right away. Omarchy's lock screen PAM gate then
-# refuses to unlock until the USB key is inserted.
+# inserted), lock the session right away. The PAM gate on the lock screen
+# (Omarchy, greetd, SDDM, GDM, LightDM, swaylock, hyprlock, ...) then refuses
+# to unlock until the USB key is inserted.
 set -u
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -18,7 +19,7 @@ key_present() { /usr/local/lib/usbkey/usbkey-check >/dev/null 2>&1; }
 key_present && exit 0
 
 # Wait for the autologin session to appear (up to 90 s; the disk was already
-# unlocked, so this is just Hyprland and the shell starting).
+# unlocked, so this is just the desktop starting).
 line=""
 for _ in $(seq 1 90); do
   key_present && exit 0
@@ -33,10 +34,10 @@ rest=${line#*$'\t'}
 name=${rest%%$'\t'*}
 home=${rest#*$'\t'}
 
-# Ask the shell to lock until it holds (the shell socket may still be coming
-# up), giving up if the USB key shows up in the meantime. Re-verify the key
-# once on entry and every 5 s: a slow udev add event at boot must not cause a
-# false lock when the stick is actually present.
+# Ask the desktop to lock until it holds (the desktop/shell may still be
+# coming up), giving up if the USB key shows up in the meantime. Re-verify the
+# key once on entry and every 5 s: a slow udev add event at boot must not
+# cause a false lock when the stick is actually present.
 /usr/local/lib/usbkey/usbkey-udev add >/dev/null 2>&1 || true
 key_present && exit 0
 tick=0
@@ -47,10 +48,15 @@ for _ in $(seq 1 60); do
     key_present && exit 0
   fi
   tick=$((tick + 1))
-  usbkey_shell_for_session "$uid" "$name" "$home" lock lock >/dev/null 2>&1 || true
-  reply=$(usbkey_shell_for_session "$uid" "$name" "$home" lock status 2>/dev/null || true)
-  if [[ $reply == *'"locked":true'* || $reply == *'"secure":true'* ]]; then
+  usbkey_lock_session "$uid" "$name" "$home"
+  if usbkey_session_is_locked "$uid" "$name" "$home"; then
     usbkey_log "USB key absent at boot: locked session of $name"
+    exit 0
+  fi
+  # Desktops that do not report LockedHint cannot confirm the lock state;
+  # the logind Lock request has been sent, so do not loop forever.
+  if ! usbkey_omarchy_shell_available && (( tick >= 3 )); then
+    usbkey_log "USB key absent at boot: asked the desktop of $name to lock"
     exit 0
   fi
   sleep 0.5

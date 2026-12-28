@@ -6,6 +6,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 TMP=$(mktemp -d)
 trap 'rm -rf -- "$TMP"' EXIT
 FAILED=0
+ORIG_PATH=$PATH
 
 pass() { echo "ok   - $*"; }
 fail() { echo "FAIL - $*" >&2; FAILED=1; }
@@ -268,6 +269,262 @@ check "pre: absent drive queued removal log" test -s "$pre_dir/state/pending-rem
 check "pre: autologin section removed for gated boot" bash -c "! grep -q '\[initial_session\]' '$pre_dir/greetd/config.toml'"
 check "pre: original autologin config saved" grep -q '\[initial_session\]' "$pre_dir/state/greetd-config.autologin"
 check "pre: gated marker created" test -f "$pre_dir/run/usbkey/gated"
+
+# ---------------------------------------------------------------------------
+# Generic Arch support: PAM candidates, autologin adapters, boot cmdline
+# ---------------------------------------------------------------------------
+gen_rc=0
+gen="$TMP/generic"
+mkdir -p "$gen/pam" "$gen/sddm/conf.d" "$gen/gdm" "$gen/lightdm/conf.d" "$gen/bin" \
+  "$gen/cmdline.d" "$gen/limine" "$gen/loader" "$gen/kernel" "$gen/state" "$gen/run"
+printf '#%%PAM-1.0\nauth required pam_unix.so\n' >"$gen/pam/sddm"
+printf '#%%PAM-1.0\nauth required pam_unix.so\n' >"$gen/pam/swaylock"
+printf '#%%PAM-1.0\nauth include greetd\n' >"$gen/pam/greetd"
+USBKEY_PAM_DIR="$gen/pam" USBKEY_STATE_DIR="$gen/state" USBKEY_RUN="$gen/run" \
+  USBKEY_SDDM_CONF="$gen/sddm/sddm.conf" USBKEY_SDDM_CONF_DIR="$gen/sddm/conf.d" \
+  USBKEY_SDDM_GATE_DROPIN="$gen/sddm/conf.d/99-usbkey-gate.conf" \
+  USBKEY_GDM_CONFIG="$gen/gdm/custom.conf" \
+  USBKEY_LIGHTDM_CONF="$gen/lightdm/lightdm.conf" USBKEY_LIGHTDM_CONF_DIR="$gen/lightdm/conf.d" \
+  USBKEY_LIGHTDM_GATE_DROPIN="$gen/lightdm/conf.d/99-usbkey-gate.conf" \
+  USBKEY_KERNEL_CMDLINE="$gen/kernel/cmdline" USBKEY_CMDLINE_DIR="$gen/cmdline.d" \
+  USBKEY_CMDLINE_DROPIN="$gen/cmdline.d/50-usbkey.conf" \
+  USBKEY_LIMINE_DROPIN_DIR="$gen/limine" USBKEY_LIMINE_DROPIN="$gen/limine/usbkey.conf" \
+  USBKEY_LIMINE_CONF="$gen/limine.conf" \
+  USBKEY_GRUB_DEFAULT="$gen/grub-default" USBKEY_GRUB_CFG="$gen/grub.cfg" \
+  USBKEY_LOADER_DIRS="$gen/loader" USBKEY_GREETD_CONFIG="$gen/greetd.toml" \
+  bash -c '
+    set -e
+    . "$1/src/lib/usbkey-common.sh"
+    usbkey_pam_apply >/dev/null
+    grep -qF "$USBKEY_PAM_CHECK" "$USBKEY_PAM_DIR/sddm"
+    grep -qF "$USBKEY_PAM_CHECK" "$USBKEY_PAM_DIR/swaylock"
+    grep -qF "$USBKEY_PAM_CHECK" "$USBKEY_PAM_DIR/greetd"
+    ! grep -qsF "$USBKEY_PAM_CHECK" "$USBKEY_PAM_DIR/login"
+    usbkey_pam_strip >/dev/null
+    ! grep -rqF "$USBKEY_PAM_CHECK" "$USBKEY_PAM_DIR"
+
+    # SDDM autologin: detected, disabled by drop-in, restored by removing it.
+    printf "[Autologin]\nUser=alice\nSession=plasma\n" >"$USBKEY_SDDM_CONF"
+    export USBKEY_DISPLAY_MANAGER=sddm
+    usbkey_autologin_active
+    usbkey_autologin_disable
+    ! usbkey_autologin_active
+    grep -qx "User=" "$USBKEY_SDDM_GATE_DROPIN"
+    usbkey_autologin_restore
+    [ ! -e "$USBKEY_SDDM_GATE_DROPIN" ]
+
+    # GDM autologin: edit with backup, restore original.
+    printf "[daemon]\nAutomaticLoginEnable=true\nAutomaticLogin=alice\n" >"$USBKEY_GDM_CONFIG"
+    export USBKEY_DISPLAY_MANAGER=gdm
+    usbkey_autologin_active
+    usbkey_autologin_disable
+    ! usbkey_autologin_active
+    grep -qx "AutomaticLoginEnable=false" "$USBKEY_GDM_CONFIG"
+    [ -f "$USBKEY_STATE_DIR/gdm-custom.autologin" ]
+    usbkey_autologin_restore
+    grep -qx "AutomaticLoginEnable=true" "$USBKEY_GDM_CONFIG"
+    [ ! -e "$USBKEY_STATE_DIR/gdm-custom.autologin" ]
+
+    # LightDM autologin: detected, disabled by drop-in, restored.
+    printf "[Seat:*]\nautologin-user=alice\n" >"$USBKEY_LIGHTDM_CONF"
+    export USBKEY_DISPLAY_MANAGER=lightdm
+    usbkey_autologin_active
+    usbkey_autologin_disable
+    ! usbkey_autologin_active
+    grep -qx "autologin-user=" "$USBKEY_LIGHTDM_GATE_DROPIN"
+    usbkey_autologin_restore
+    [ ! -e "$USBKEY_LIGHTDM_GATE_DROPIN" ]
+
+    # Generic greetd: remove [initial_session], keep the rest.
+    printf "[default_session]\ncommand = \"greeter\"\n[initial_session]\ncommand = \"login\"\n" >"$USBKEY_GREETD_CONFIG"
+    usbkey_greetd_has_autologin
+    usbkey_greetd_remove_initial
+    ! usbkey_greetd_has_autologin
+    grep -q "\\[default_session\\]" "$USBKEY_GREETD_CONFIG"
+
+    # Boot cmdline: GRUB, kernel cmdline, Limine drop-in, loader entry.
+    printf "GRUB_TIMEOUT=2\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash\"\n" >"$USBKEY_GRUB_DEFAULT"
+    printf "root=UUID=root quiet\n" >"$USBKEY_KERNEL_CMDLINE"
+    printf "title Arch\noptions root=UUID=root rw quiet\n" >"$USBKEY_LOADER_DIRS/arch.conf"
+    printf "timeout: 1\n/+Arch\n  cmdline: root=UUID=root rw quiet\n" >"$USBKEY_LIMINE_CONF"
+    PARAMS="rd.luks.key=LUUKS=/usbkey.key:UUID=USB1 rd.luks.options=LUUKS=keyfile-timeout=20s"
+    usbkey_boot_add_params "$PARAMS"
+    grep -q "quiet splash rd.luks.key=LUUKS=/usbkey.key:UUID=USB1" "$USBKEY_GRUB_DEFAULT"
+    grep -q "rd.luks.options=LUUKS=keyfile-timeout=20s" "$USBKEY_CMDLINE_DROPIN"
+    grep -q "root=UUID=root quiet$" "$USBKEY_KERNEL_CMDLINE"
+    grep -q "rd.luks.options=LUUKS=keyfile-timeout=20s" "$USBKEY_LOADER_DIRS/arch.conf"
+    grep -q "rd.luks.options=LUUKS=keyfile-timeout=20s" "$USBKEY_LIMINE_DROPIN"
+    grep -q "cmdline: root=UUID=root rw quiet$" "$USBKEY_LIMINE_CONF"
+    usbkey_boot_remove_params "$PARAMS"
+    [ ! -e "$USBKEY_CMDLINE_DROPIN" ]
+    [ ! -e "$USBKEY_LIMINE_DROPIN" ]
+    ! grep -q "rd.luks" "$USBKEY_GRUB_DEFAULT"
+    grep -q "quiet splash" "$USBKEY_GRUB_DEFAULT"
+    ! grep -q "rd.luks" "$USBKEY_KERNEL_CMDLINE"
+    ! grep -q "rd.luks" "$USBKEY_LOADER_DIRS/arch.conf"
+    ! grep -q "rd.luks" "$USBKEY_LIMINE_CONF"
+    grep -q "cmdline: root=UUID=root rw quiet" "$USBKEY_LIMINE_CONF"
+  ' _ "$ROOT" || gen_rc=$?
+check "generic pam: gates sddm/swaylock/greetd and leaves login untouched" test "$gen_rc" = 0
+check "generic autologin: sddm/gdm/lightdm/greetd adapters work" test "$gen_rc" = 0
+check "generic boot cmdline: add/remove across grub, kernel cmdline, limine, loader" test "$gen_rc" = 0
+
+# Check the boot editors separately with a non-existent cmdline.d so the
+# kernel cmdline file is used, and a missing limine drop-in dir.
+gen2_rc=0
+gen2="$TMP/generic2"
+mkdir -p "$gen2/loader"
+printf "root=UUID=root rw\n" >"$gen2/kernel-cmdline"
+printf "options root=UUID=root rw\n" >"$gen2/loader/arch.conf"
+printf "cmdline: root=UUID=root rw\n" >"$gen2/limine.conf"
+USBKEY_CMDLINE_DIR="$gen2/no-such-dir" USBKEY_CMDLINE_DROPIN="$gen2/no-such-dir/50.conf" \
+  USBKEY_KERNEL_CMDLINE="$gen2/kernel-cmdline" \
+  USBKEY_LIMINE_DROPIN_DIR="$gen2/limine-missing" USBKEY_LIMINE_DROPIN="$gen2/limine-missing/usbkey.conf" \
+  USBKEY_LIMINE_CONF="$gen2/limine.conf" \
+  USBKEY_GRUB_DEFAULT="$gen2/no-grub" USBKEY_LOADER_DIRS="$gen2/loader" \
+  bash -c '
+    set -e
+    . "$1/src/lib/usbkey-common.sh"
+    P="cryptkey=UUID=USB1:vfat:/usbkey.key"
+    usbkey_boot_add_params "$P"
+    grep -q "rw cryptkey=UUID=USB1:vfat:/usbkey.key" "$USBKEY_KERNEL_CMDLINE"
+    grep -q "rw cryptkey=UUID=USB1:vfat:/usbkey.key" "$USBKEY_LIMINE_CONF"
+    grep -q "rw cryptkey=UUID=USB1:vfat:/usbkey.key" "$USBKEY_LOADER_DIRS/arch.conf"
+    [ ! -e "$USBKEY_CMDLINE_DROPIN" ]
+    usbkey_boot_remove_params "$P"
+    ! grep -q "cryptkey" "$USBKEY_KERNEL_CMDLINE"
+    ! grep -q "cryptkey" "$USBKEY_LIMINE_CONF"
+    ! grep -q "cryptkey" "$USBKEY_LOADER_DIRS/arch.conf"
+  ' _ "$ROOT" || gen2_rc=$?
+check "generic boot cmdline: fallback kernel cmdline and static limine edit" test "$gen2_rc" = 0
+
+# Key UUID extraction used by the initramfs wait hook.
+check "usbkey-wait extracts UUID from cryptkey and rd.luks.key" bash -c '
+  src=$(sed -n "/^key_uuid_from_arg()/,/^}/p" "$1/src/initcpio/hooks/usbkey-wait")
+  eval "$src"
+  [ "$(key_uuid_from_arg "UUID=AA11:vfat:/usbkey.key")" = AA11 ]
+  [ "$(key_uuid_from_arg "LUUKS=/usbkey.key:UUID=BB22")" = BB22 ]
+  [ "$(key_uuid_from_arg "/usbkey.key:UUID=CC33:UUID=LUUKS")" = CC33 ]
+' _ "$ROOT"
+
+# ---------------------------------------------------------------------------
+# Windows profile (separate from the Arch profile)
+# ---------------------------------------------------------------------------
+for f in install.ps1 uninstall.ps1 usbkey.ps1 usbkey-watch.ps1 usbkey-pre.ps1 usbkey-first-login.ps1 usbkey-user-agent.ps1 lib/usbkey-common.ps1; do
+  if [[ -f $ROOT/windows/$f ]]; then pass "windows files: $f present"; else fail "windows files: $f present"; fi
+done
+check "windows profile stores data under ProgramData\\usbkey, not /etc/usbkey" bash -c '
+  ! grep -rqE --include='*.ps1' "/etc/usbkey|/var/lib/usbkey|/run/usbkey" "$1/windows"
+' _ "$ROOT"
+check "windows enroll refuses non-USB and system disks" bash -c '
+  grep -q "BusType -ne .USB." "$1/windows/usbkey.ps1" &&
+  grep -q "IsSystem" "$1/windows/usbkey.ps1" &&
+  grep -q "Clear-Disk" "$1/windows/usbkey.ps1"
+' _ "$ROOT"
+check "windows watcher logs events and arms require-password on removal" bash -c '
+  grep -q "Invoke-UsbKeyInserted" "$1/windows/usbkey-watch.ps1" &&
+  grep -q "Invoke-UsbKeyRemoval" "$1/windows/usbkey-watch.ps1" &&
+  grep -q "require-password" "$1/windows/lib/usbkey-common.ps1" &&
+  grep -q "usbkey.log" "$1/windows/lib/usbkey-common.ps1"
+' _ "$ROOT"
+check "windows pre/first-login gate autologin; user agent locks without key" bash -c '
+  grep -q "Disable-UsbKeyAutologon" "$1/windows/usbkey-pre.ps1" &&
+  grep -q "Set-UsbKeyState .gated." "$1/windows/usbkey-pre.ps1" &&
+  grep -q "Restore-UsbKeyAutologon" "$1/windows/usbkey-first-login.ps1" &&
+  grep -q "Remove-UsbKeyState .gated." "$1/windows/usbkey-first-login.ps1" &&
+  grep -q "Lock-UsbKeyWorkstation" "$1/windows/usbkey-user-agent.ps1" &&
+  grep -q "Restore-UsbKeyAutologon" "$1/windows/lib/usbkey-common.ps1"
+' _ "$ROOT"
+check "windows supports optional BitLocker StartupKey on the USB drive" bash -c '
+  grep -q "StartupKey" "$1/windows/lib/usbkey-common.ps1" &&
+  grep -q "UseBitLocker" "$1/windows/usbkey.ps1" &&
+  grep -q "BitLockerStartupKeyId" "$1/windows/usbkey.ps1"
+' _ "$ROOT"
+check "windows install registers pre, watcher, first-login and user agent tasks" bash -c '
+  grep -q "usbkey-pre" "$1/windows/install.ps1" &&
+  grep -q "usbkey-watch" "$1/windows/install.ps1" &&
+  grep -q "usbkey-first-login" "$1/windows/install.ps1" &&
+  grep -q "usbkey-user-agent" "$1/windows/install.ps1" &&
+  grep -q "AtStartup" "$1/windows/install.ps1" &&
+  grep -q "AtLogOn" "$1/windows/install.ps1"
+' _ "$ROOT"
+PATH=$ORIG_PATH
+if command -v pwsh >/dev/null 2>&1; then
+  if pwsh -NoLogo -NoProfile -File "$ROOT/tests/test-windows.ps1" >/dev/null 2>&1; then
+    pass "windows PowerShell tests (test-windows.ps1)"
+  else
+    fail "windows PowerShell tests (test-windows.ps1)"
+  fi
+elif command -v powershell >/dev/null 2>&1; then
+  if powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$ROOT/tests/test-windows.ps1" >/dev/null 2>&1; then
+    pass "windows PowerShell tests (test-windows.ps1)"
+  else
+    fail "windows PowerShell tests (test-windows.ps1)"
+  fi
+else
+  pass "windows PowerShell tests skipped (no pwsh/powershell installed)"
+fi
+
+# ---------------------------------------------------------------------------
+# Initramfs kinds and generated boot parameters
+# ---------------------------------------------------------------------------
+bp_rc=0
+bp_dir="$TMP/bootparams"
+mkdir -p "$bp_dir/dracut" "$bp_dir/mkinitcpio"
+printf 'quiet\n' >"$bp_dir/proc"
+printf 'rd.luks.name=OTHER=root\n' >"$bp_dir/proc-rdname"
+printf 'omit_dracutmodules+=" systemd "\n' >"$bp_dir/dracut/50-shell.conf"
+USBKEY_PROC_CMDLINE="$bp_dir/proc" USBKEY_DRACUT_CONF="$bp_dir/dracut/50-usbkey.conf" \
+  MKINITCPIO_DROPIN="$bp_dir/mkinitcpio/50-usbkey.conf" \
+  bash -c '
+    set -e
+    . "$1/src/lib/usbkey-common.sh"
+    die() { echo "die: $*" >&2; return 1; }
+    eval "$(sed -n "/^build_boot_params()/,/^}/p" "$1/src/bin/usbkey")"
+    eval "$(sed -n "/^write_mkinitcpio_dropin()/,/^}/p" "$1/src/bin/usbkey")"
+    eval "$(sed -n "/^write_dracut_conf()/,/^}/p" "$1/src/bin/usbkey")"
+
+    # busybox encrypt
+    build_boot_params encrypt LUKS1 USB1 root
+    [ "$BOOT_PARAMS" = "cryptkey=UUID=USB1:vfat:/usbkey.key" ]
+
+    # sd-encrypt: adds rd.luks.name only when the current cmdline has none.
+    build_boot_params sd-encrypt LUKS1 USB1 root
+    case " $BOOT_PARAMS " in *" rd.luks.name=LUKS1=root "*) ;; *) exit 1 ;; esac
+    case " $BOOT_PARAMS " in *" rd.luks.key=LUKS1=/usbkey.key:UUID=USB1 "*) ;; *) exit 1 ;; esac
+    case " $BOOT_PARAMS " in *" rd.luks.options=LUKS1=keyfile-timeout=20s "*) ;; *) exit 1 ;; esac
+    USBKEY_PROC_CMDLINE="$2/proc-rdname" build_boot_params sd-encrypt LUKS1 USB1 root
+    case " $BOOT_PARAMS " in *" rd.luks.name="*) exit 1 ;; esac
+    case " $BOOT_PARAMS " in *" rd.luks.key=LUKS1=/usbkey.key:UUID=USB1 "*) ;; *) exit 1 ;; esac
+
+    # dracut with systemd (no omit_dracutmodules): systemd-cryptsetup syntax
+    mkdir -p "$2/dracut-sd"
+    USBKEY_DRACUT_CONF="$2/dracut-sd/50-usbkey.conf" build_boot_params dracut LUKS1 USB1 root
+    case " $BOOT_PARAMS " in *" rd.luks.key=LUKS1=/usbkey.key:UUID=USB1 "*) ;; *) exit 1 ;; esac
+    case " $BOOT_PARAMS " in *" rd.luks.options=LUKS1=keyfile-timeout=20s "*) ;; *) exit 1 ;; esac
+
+    # shell-based dracut: keyfile:USB:LUKS + timeout
+    USBKEY_DRACUT_CONF="$2/dracut/50-usbkey.conf" build_boot_params dracut LUKS1 USB1 root
+    [ "$BOOT_PARAMS" = "rd.luks.key=/usbkey.key:UUID=USB1:UUID=LUKS1 rd.luks.key.tout=3" ]
+
+    # mkinitcpio drop-in inserts usbkey-wait before encrypt...
+    write_mkinitcpio_dropin
+    HOOKS=(base udev block encrypt filesystems)
+    . "$MKINITCPIO_DROPIN"
+    [ "${HOOKS[*]}" = "base udev block usbkey-wait encrypt filesystems" ]
+    # ...and before sd-encrypt, without duplicating an existing hook.
+    HOOKS=(base systemd sd-encrypt filesystems usbkey-wait)
+    . "$MKINITCPIO_DROPIN"
+    [ "${HOOKS[*]}" = "base systemd usbkey-wait sd-encrypt filesystems" ]
+
+    # dracut drop-in names the USB and vfat modules.
+    write_dracut_conf
+    grep -q "force_drivers" "$USBKEY_DRACUT_CONF"
+    grep -q "usb_storage" "$USBKEY_DRACUT_CONF"
+    grep -q "vfat" "$USBKEY_DRACUT_CONF"
+  ' _ "$ROOT" "$bp_dir" || bp_rc=$?
+check "boot params: encrypt, sd-encrypt, dracut systemd/shell variants" test "$bp_rc" = 0
+check "mkinitcpio/dracut drop-ins: hook ordering and USB/vfat modules" test "$bp_rc" = 0
 
 # ---------------------------------------------------------------------------
 # 5. syntax of all shell files

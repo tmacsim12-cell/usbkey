@@ -3,6 +3,7 @@ Description=Require the usbkey user password once after the USB drive was remove
 Documentation=file:///usr/local/lib/usbkey/usbkey-pre
 ConditionPathExists=/etc/usbkey/enabled
 After=local-fs.target
+Before=display-manager.service
 Before=greetd.service
 
 [Service]

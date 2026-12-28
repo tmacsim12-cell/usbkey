@@ -1,17 +1,29 @@
 #!/usr/bin/ash
-# Wait up to 20 seconds for the USB partition named by cryptkey=UUID=... so
-# the stick may be plugged in after power-on. Always returns success: when
-# the keyfile never appears the encrypt hook asks for the disk passphrase as
-# usual, so this can never prevent the machine from booting.
+# Wait up to 20 seconds for the USB key partition named by the kernel command
+# line (busybox encrypt cryptkey=UUID=... or systemd/dracut
+# rd.luks.key=...:UUID=...) so the stick may be plugged in after power-on.
+# Always returns success: when the keyfile never appears the normal passphrase
+# prompt is used, so this can never prevent the machine from booting.
+
+key_uuid_from_arg() {
+    local arg="$1" part
+    local IFS=:
+    for part in $arg; do
+        case "$part" in
+            UUID=*) printf '%s' "${part#UUID=}"; return 0 ;;
+        esac
+    done
+    return 1
+}
 
 run_hook() {
-    local cryptkey tag uuid i
-    cryptkey="$(getarg cryptkey)"
-    case "$cryptkey" in
-        UUID=*:*) tag="${cryptkey%%:*}"; uuid="${tag#UUID=}" ;;
-        *) return 0 ;;
-    esac
-    [ -n "$uuid" ] || return 0
+    local arg uuid i
+    for arg in "$(getarg cryptkey)" "$(getarg rd.luks.key)"; do
+        [ -n "$arg" ] || continue
+        uuid="$(key_uuid_from_arg "$arg")" || continue
+        break
+    done
+    [ -n "${uuid:-}" ] || return 0
     i=0
     while [ "$i" -lt 20 ]; do
         if [ -e "/dev/disk/by-uuid/$uuid" ]; then

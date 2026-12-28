@@ -2,7 +2,7 @@
 Description=Clear the usbkey password requirement after a password login
 Documentation=file:///usr/local/lib/usbkey/usbkey-first-login
 ConditionPathExists=/etc/usbkey/enabled
-After=greetd.service
+After=display-manager.service greetd.service
 
 [Service]
 Type=simple

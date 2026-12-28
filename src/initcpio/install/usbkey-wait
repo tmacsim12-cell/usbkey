@@ -11,8 +11,9 @@ build() {
 
 help() {
     cat <<HELPEOF
-Waits briefly for the USB key partition named by cryptkey=UUID=... before
-the encrypt hook reads it, so the flash drive can be plugged in after
+Waits briefly for the USB key partition named by cryptkey=UUID=... (busybox
+encrypt hook) or rd.luks.key=...:UUID=... (systemd sd-encrypt / dracut)
+before the LUKS unlock runs, so the flash drive can be plugged in after
 power-on. Falls back to the normal passphrase prompt when it does not appear.
 HELPEOF
 }
